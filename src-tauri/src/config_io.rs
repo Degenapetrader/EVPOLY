@@ -609,10 +609,8 @@ mod tests {
         profile.sizing_config = serde_json::json!({"POLY_DEPOSIT_WALLET_ADDRESS": "stale"});
         let secrets = HashMap::from([("POLY_FUNDER_WALLET_ADDRESS".into(), "stale".into())]);
 
-        let temp_dir = std::env::temp_dir().join(format!(
-            "evpoly-config-io-eoa-test-{}",
-            std::process::id()
-        ));
+        let temp_dir =
+            std::env::temp_dir().join(format!("evpoly-config-io-eoa-test-{}", std::process::id()));
         std::fs::create_dir_all(&temp_dir).expect("create temp dir");
         let env_path = generate_env_file(&profile, &secrets, &temp_dir).expect("generate env");
         let content = std::fs::read_to_string(&env_path).expect("read env");

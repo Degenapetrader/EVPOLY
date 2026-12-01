@@ -197,6 +197,7 @@ pub fn generate_env_file(
     }
 
     if profile.signature_type == 0 {
+        env_map.insert("POLY_SIGNATURE_TYPE".into(), "0".into());
         for key in [
             "POLY_PROXY_WALLET_ADDRESS",
             "POLY_DEPOSIT_WALLET_ADDRESS",
@@ -601,7 +602,10 @@ mod tests {
         let mut profile = sample_profile();
         profile.signature_type = 0;
         profile.deposit_wallet_address = "0x3333333333333333333333333333333333333333".to_string();
-        profile.strategy_config = serde_json::json!({"POLY_PROXY_WALLET_ADDRESS": "stale"});
+        profile.strategy_config = serde_json::json!({
+            "POLY_PROXY_WALLET_ADDRESS": "stale",
+            "POLY_SIGNATURE_TYPE": 3
+        });
         profile.sizing_config = serde_json::json!({"POLY_DEPOSIT_WALLET_ADDRESS": "stale"});
         let secrets = HashMap::from([("POLY_FUNDER_WALLET_ADDRESS".into(), "stale".into())]);
 

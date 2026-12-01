@@ -42,6 +42,7 @@ pub mod symbol_ownership;
 pub mod tracking_db;
 pub mod trader;
 pub mod ui_contracts;
+pub mod wallet_check;
 pub mod weekend_policy;
 
 // Re-export commonly used types

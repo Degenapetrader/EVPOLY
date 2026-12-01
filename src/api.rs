@@ -105,10 +105,8 @@ impl std::fmt::Display for GammaIdsRejected {
 /// The runtime only READS these approvals; it never sends a V2 approval transaction.
 const POLYMARKET_POSITION_MANAGER_ADDRESS: &str = "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF";
 /// The approvals list on wallets-auth.md names Neg Risk Adapter 0xd91E...; the CLOB v1 Neg Risk
-/// Adapter deprecation note names NegRiskCtfCollateralAdapter 0xadA2.... Either one satisfies the
-/// adapter approval until the docs agree.
-const POLYMARKET_NEG_RISK_CTF_COLLATERAL_ADAPTER_ADDRESS: &str =
-    "0xadA2005600Dec949baf300f4C6120000bDB6eAab";
+/// Adapter deprecation note names NegRiskCtfCollateralAdapter 0xadA2... (defined below). Either
+/// one satisfies the adapter approval until the docs agree.
 const WALLET_APPROVAL_RPC_CALL_TIMEOUT: Duration = Duration::from_secs(8);
 const POLYMARKET_PUSD_COLLATERAL_ADDRESS: &str = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB";
 /// Bridged USDC.e: the collateral of standard CTF positions and the only CollateralOnramp asset.
@@ -11884,7 +11882,19 @@ mod tests {
             "PROXY"
         );
         assert!(api_with(Some(0)).resolve_relayer_wallet_mode().is_err());
-        // Funder alias wins over the deposit field, as for CLOB auth.
+        // Deposit field and funder alias that disagree are refused, as for CLOB auth.
+        assert!(PolymarketApi::new(
+            "https://gamma-api.polymarket.com".to_string(),
+            "https://clob.polymarket.com".to_string(),
+            None,
+            None,
+            Some("0x2222222222222222222222222222222222222222".to_string()),
+            Some("0x3333333333333333333333333333333333333333".to_string()),
+            Some(3),
+        )
+        .resolve_deposit_wallet_address()
+        .is_err());
+        // The alias alone is accepted.
         assert_eq!(
             format!(
                 "{:#x}",
@@ -11893,7 +11903,7 @@ mod tests {
                     "https://clob.polymarket.com".to_string(),
                     None,
                     None,
-                    Some("0x2222222222222222222222222222222222222222".to_string()),
+                    None,
                     Some("0x3333333333333333333333333333333333333333".to_string()),
                     Some(3),
                 )

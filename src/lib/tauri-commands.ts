@@ -358,7 +358,25 @@ export type SetupDoctorItemStatus =
   | "fixed"
   | "missing_user"
   | "missing_generated"
+  | "skipped"
   | "failed";
+
+/** Result of the bundled runtime's `--wallet-check` self-check (no orders, no transactions). */
+export interface WalletCheckSummary {
+  state: "ready" | "incomplete" | "error" | "unsupported" | string;
+  message: string;
+  exit_code: number | null;
+  version: string | null;
+  wallet_type: "eoa" | "proxy" | "safe" | "deposit" | string | null;
+  signer: string | null;
+  funder: string | null;
+  clob_auth: "ok" | "failed" | string | null;
+  collateral_usd: number | null;
+  approvals_complete: boolean | null;
+  missing_approvals: string[];
+  relayer_key: "present" | "missing" | string | null;
+  errors: string[];
+}
 
 export interface SetupDoctorItem {
   key: string;
@@ -383,6 +401,7 @@ export interface SetupDoctorResult {
   bot_was_running: boolean;
   bot_restarted: boolean;
   popup?: SetupDoctorPopup | null;
+  wallet_check?: WalletCheckSummary | null;
 }
 
 export type WeekendPolicy = "off" | "pause";

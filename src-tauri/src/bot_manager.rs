@@ -575,6 +575,63 @@ fn spawn_bot_sidecar(
         .map_err(|e| format!("spawn: {e}"))
 }
 
+/// Runs the bundled runtime once as `evpoly-bot --wallet-check` with the same env
+/// and working directory as a normal start. The check places no orders and sends
+/// no transactions; only stdout is kept (stderr carries runtime logs). The child is
+/// killed if it does not finish within `timeout`.
+pub async fn run_wallet_check_sidecar(
+    app_handle: &AppHandle,
+    env_vars: HashMap<String, String>,
+    data_dir: &PathBuf,
+    timeout: Duration,
+) -> Result<crate::wallet_check::WalletCheckRun, String> {
+    const MAX_STDOUT_BYTES: usize = 64 * 1024;
+    let (mut rx, child) = app_handle
+        .shell()
+        .sidecar("evpoly-bot")
+        .map_err(|e| format!("sidecar init: {e}"))?
+        .args([crate::wallet_check::WALLET_CHECK_ARG])
+        .envs(env_vars)
+        .current_dir(data_dir)
+        .spawn()
+        .map_err(|e| format!("spawn: {e}"))?;
+
+    let mut stdout = String::new();
+    let collect = async {
+        while let Some(event) = rx.recv().await {
+            match event {
+                CommandEvent::Stdout(bytes) => {
+                    if stdout.len() < MAX_STDOUT_BYTES {
+                        stdout.push_str(&String::from_utf8_lossy(&bytes));
+                        if !stdout.ends_with('\n') {
+                            stdout.push('\n');
+                        }
+                    }
+                }
+                CommandEvent::Terminated(payload) => return Some(payload.code),
+                _ => {}
+            }
+        }
+        None
+    };
+    let outcome = tokio::time::timeout(timeout, collect).await;
+    match outcome {
+        Ok(terminated) => Ok(crate::wallet_check::WalletCheckRun {
+            exit_code: terminated.flatten(),
+            stdout,
+            timed_out: false,
+        }),
+        Err(_) => {
+            let _ = child.kill();
+            Ok(crate::wallet_check::WalletCheckRun {
+                exit_code: None,
+                stdout,
+                timed_out: true,
+            })
+        }
+    }
+}
+
 fn spawn_bot_event_reader(
     mut rx: Receiver<CommandEvent>,
     log_buf: Arc<Mutex<LogBuffer>>,
@@ -1301,7 +1358,7 @@ fn unix_stop_processes(image_names: &[&str], command_marker: &str) -> bool {
     stopped
 }
 
-fn read_env_file_pairs(path: &PathBuf) -> Result<HashMap<String, String>, String> {
+pub(crate) fn read_env_file_pairs(path: &PathBuf) -> Result<HashMap<String, String>, String> {
     let content = std::fs::read_to_string(path).map_err(|e| format!("read env file: {e}"))?;
     let mut vars = HashMap::new();
 

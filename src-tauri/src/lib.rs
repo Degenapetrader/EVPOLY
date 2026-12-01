@@ -9,6 +9,7 @@ pub mod liquidity_rewards;
 pub mod log_stream;
 pub mod portfolio_api;
 pub mod profile_manager;
+pub mod wallet_check;
 pub mod wallet_rpc;
 pub mod wallet_sync;
 
@@ -498,8 +499,6 @@ struct DesktopConfig {
     #[serde(default)]
     deposit_wallet: String,
     sig_type: u8,
-    #[serde(default)]
-    magic_managed_profile: bool,
     #[serde(default = "default_weekend_policy")]
     weekend_policy: String,
     symbols: Vec<String>,
@@ -568,6 +567,8 @@ struct SetupDoctorResult {
     bot_restarted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     popup: Option<SetupDoctorPopup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wallet_check: Option<wallet_check::WalletCheckSummary>,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -821,7 +822,6 @@ fn default_desktop_config(eoa_wallet: String, proxy_wallet: String, sig_type: u8
         proxy_wallet,
         deposit_wallet: String::new(),
         sig_type,
-        magic_managed_profile: false,
         weekend_policy: default_weekend_policy(),
         symbols: DESKTOP_SYMBOL_ORDER
             .iter()
@@ -1289,6 +1289,7 @@ fn doctor_result(
         bot_was_running,
         bot_restarted,
         popup,
+        wallet_check: None,
     }
 }
 
@@ -1333,6 +1334,73 @@ fn polymarket_funders_from_private_key(
     })
 }
 
+/// Parses a pasted EVM address in any hex case and returns its EIP-55 checksum
+/// form, which the runtime expects. Mixed-case input must already carry a valid
+/// checksum, so a typo in a checksummed address is rejected, not "fixed".
+fn normalize_evm_address(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let body = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .ok_or_else(|| "it must start with 0x".to_string())?;
+    if body.len() != 40 || !body.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err("it must be 0x followed by 40 hex characters".to_string());
+    }
+    let address = AlloyAddress::from_str(&format!("0x{body}"))
+        .map_err(|e| format!("it could not be parsed ({e})"))?;
+    let checksummed = address.to_checksum(None);
+    let mixed_case = body.chars().any(|ch| ch.is_ascii_uppercase())
+        && body.chars().any(|ch| ch.is_ascii_lowercase());
+    if mixed_case && checksummed[2..] != *body {
+        return Err("its checksum does not match (check it for a typo)".to_string());
+    }
+    Ok(checksummed)
+}
+
+fn wallet_mode_funder_label(sig_type: u8) -> &'static str {
+    match sig_type {
+        3 => "Deposit wallet address",
+        2 => "Safe wallet address",
+        _ => "Proxy wallet address",
+    }
+}
+
+fn normalize_wallet_field(value: &mut String, active: bool, label: &str) -> Result<(), String> {
+    let trimmed = value.trim().to_string();
+    if trimmed.is_empty() {
+        value.clear();
+        return Ok(());
+    }
+    match normalize_evm_address(&trimmed) {
+        Ok(normalized) => {
+            *value = normalized;
+            Ok(())
+        }
+        Err(err) if active => Err(format!("{label} is not valid: {err}.")),
+        Err(_) => {
+            *value = trimmed;
+            Ok(())
+        }
+    }
+}
+
+/// Stores wallet addresses in EIP-55 form. The address the active wallet type
+/// trades from must be valid when it is set; other saved addresses are only
+/// normalized when they parse.
+fn normalize_desktop_wallet_addresses(config: &mut DesktopConfig) -> Result<(), String> {
+    normalize_wallet_field(
+        &mut config.deposit_wallet,
+        config.sig_type == 3,
+        wallet_mode_funder_label(3),
+    )?;
+    normalize_wallet_field(
+        &mut config.proxy_wallet,
+        matches!(config.sig_type, 1 | 2),
+        wallet_mode_funder_label(config.sig_type),
+    )?;
+    Ok(())
+}
+
 fn bound_wallet_for_config(config: &DesktopConfig, eoa_wallet: &str) -> Result<String, String> {
     if matches!(config.sig_type, 1 | 2) {
         let proxy = config.proxy_wallet.trim();
@@ -1343,7 +1411,10 @@ fn bound_wallet_for_config(config: &DesktopConfig, eoa_wallet: &str) -> Result<S
     } else if config.sig_type == 3 {
         let deposit = config.deposit_wallet.trim();
         if deposit.is_empty() {
-            return Err("deposit wallet is required for deposit wallet mode".to_string());
+            return Err(
+                "deposit wallet is required for deposit wallet mode: paste the wallet address from the profile menu on polymarket.com"
+                    .to_string(),
+            );
         }
         Ok(deposit.to_string())
     } else {
@@ -1371,10 +1442,6 @@ fn clean_relayer_remote_signer_token(config: &DesktopConfig) -> String {
 
 fn wallet_mode_needs_approval_status(signature_type: u8) -> bool {
     matches!(signature_type, 1 | 2 | 3)
-}
-
-fn is_magic_managed_profile_name(name: &str) -> bool {
-    name.trim_start().starts_with("Magic ")
 }
 
 fn distinct_order_signer_primary_token(remote_signer_token: &str, primary_token: &str) -> String {
@@ -1469,34 +1536,113 @@ fn audit_setup_doctor(config: &DesktopConfig) -> SetupDoctorAudit {
         }
     }
 
-    if matches!(config.sig_type, 1 | 2) && config.proxy_wallet.trim().is_empty() {
-        push_doctor_missing_user(
-            &mut audit,
-            "proxy_wallet",
-            "Proxy Wallet",
-            "Proxy and Safe modes require a proxy wallet address in Settings -> Setup.",
-            None,
-            true,
-        );
+    if matches!(config.sig_type, 1 | 2) {
+        let proxy = config.proxy_wallet.trim();
+        if proxy.is_empty() {
+            push_doctor_missing_user(
+                &mut audit,
+                "proxy_wallet",
+                "Proxy Wallet",
+                "Proxy and Safe modes require a proxy wallet address in Settings -> Setup.",
+                None,
+                true,
+            );
+        } else {
+            match normalize_evm_address(proxy) {
+                Err(err) => push_doctor_missing_user(
+                    &mut audit,
+                    "proxy_wallet",
+                    "Proxy Wallet",
+                    format!(
+                        "The {} is not valid: {err}. Copy it again from polymarket.com and paste it into Settings -> Setup.",
+                        wallet_mode_funder_label(config.sig_type).to_ascii_lowercase()
+                    ),
+                    None,
+                    true,
+                ),
+                Ok(normalized) if normalized != proxy => push_doctor_missing_generated(
+                    &mut audit,
+                    "wallet_address_format",
+                    "Wallet Address Format",
+                    "The wallet address will be saved in checksum (EIP-55) format.",
+                    None,
+                ),
+                Ok(_) => {}
+            }
+        }
     }
 
-    if matches!(config.sig_type, 1 | 2) && config.relayer_api_key.trim().is_empty() {
+    if config.sig_type == 3 {
+        let deposit = config.deposit_wallet.trim();
+        if deposit.is_empty() {
+            push_doctor_missing_user(
+                &mut audit,
+                "deposit_wallet",
+                "Deposit Wallet",
+                "Deposit Wallet mode needs your deposit wallet address. Copy it from the profile menu on polymarket.com and paste it into Settings -> Setup.",
+                None,
+                true,
+            );
+        } else {
+            match normalize_evm_address(deposit) {
+                Err(err) => push_doctor_missing_user(
+                    &mut audit,
+                    "deposit_wallet",
+                    "Deposit Wallet",
+                    format!(
+                        "The deposit wallet address is not valid: {err}. Copy it again from polymarket.com and paste it into Settings -> Setup."
+                    ),
+                    None,
+                    true,
+                ),
+                Ok(normalized)
+                    if derived_eoa
+                        .as_deref()
+                        .map(|eoa| eoa.eq_ignore_ascii_case(&normalized))
+                        .unwrap_or(false) =>
+                {
+                    push_doctor_missing_user(
+                        &mut audit,
+                        "deposit_wallet",
+                        "Deposit Wallet",
+                        "The deposit wallet address is the same as the private key's own (signer) address. Paste the deposit wallet address shown on polymarket.com instead.",
+                        None,
+                        true,
+                    )
+                }
+                Ok(normalized) if normalized != deposit => push_doctor_missing_generated(
+                    &mut audit,
+                    "wallet_address_format",
+                    "Wallet Address Format",
+                    "The wallet address will be saved in checksum (EIP-55) format.",
+                    None,
+                ),
+                Ok(_) => {}
+            }
+        }
+    }
+
+    if wallet_mode_needs_approval_status(config.sig_type)
+        && config.relayer_api_key.trim().is_empty()
+    {
         push_doctor_missing_user(
             &mut audit,
             "relayer_api_key",
             "Relayer API Key",
-            "Get RELAYER_API_KEY from https://polymarket.com/settings?tab=api-keys, then paste it into Settings -> Setup. Required only for supported gasless wallet operations; no EVPOLY registration is needed.",
+            "Smart wallets need your own Relayer API key for automatic on-chain actions (redeem, merge, wrap). Create it at polymarket.com -> Settings -> API Keys (https://polymarket.com/settings?tab=api-keys) and paste it into Settings -> Setup. Trading works without it.",
             None,
             false,
         );
     }
 
-    if matches!(config.sig_type, 1 | 2) && config.relayer_api_key_address.trim().is_empty() {
+    if wallet_mode_needs_approval_status(config.sig_type)
+        && config.relayer_api_key_address.trim().is_empty()
+    {
         push_doctor_missing_user(
             &mut audit,
             "relayer_api_key_address",
             "Relayer API Key Address",
-            "Get RELAYER_API_KEY_ADDRESS from https://polymarket.com/settings?tab=api-keys, then paste it into Settings -> Setup. Required only for supported gasless wallet operations; no EVPOLY registration is needed.",
+            "Paste the Signer Address shown next to your Relayer API key at polymarket.com -> Settings -> API Keys (https://polymarket.com/settings?tab=api-keys) into Settings -> Setup.",
             None,
             false,
         );
@@ -1561,7 +1707,7 @@ fn doctor_needs_you_popup(audit: &SetupDoctorAudit) -> SetupDoctorPopup {
     if has_relayer_issue && audit.missing_generated_labels.is_empty() {
         return doctor_popup(
             "Add Relayer Credentials",
-            "Get RELAYER_API_KEY and RELAYER_API_KEY_ADDRESS from https://polymarket.com/settings?tab=api-keys, then paste them into Settings -> Setup. Required only for supported gasless wallet operations; no EVPOLY registration is needed.",
+            "Create a Relayer API key at polymarket.com -> Settings -> API Keys (https://polymarket.com/settings?tab=api-keys), then paste the key and its Signer Address into Settings -> Setup. Trading works without it, but automatic on-chain actions (redeem, merge, wrap) for this smart wallet stay off.",
         );
     }
 
@@ -1584,6 +1730,83 @@ fn doctor_needs_you_popup(audit: &SetupDoctorAudit) -> SetupDoctorPopup {
             missing
         ),
     )
+}
+
+fn wallet_check_doctor_item(summary: &wallet_check::WalletCheckSummary) -> SetupDoctorItem {
+    doctor_item(
+        "wallet_check",
+        "Wallet Check",
+        summary.doctor_item_status(),
+        summary.message.clone(),
+        None,
+    )
+}
+
+/// Popup for a wallet check that needs the user, or `None` when the check is
+/// ready or could not run on this runtime build.
+fn wallet_check_popup(summary: &wallet_check::WalletCheckSummary) -> Option<SetupDoctorPopup> {
+    match summary.state.as_str() {
+        "error" => Some(doctor_popup("Wallet Check Failed", summary.message.clone())),
+        "incomplete"
+            if !summary.missing_approvals.is_empty()
+                || summary.approvals_complete == Some(false) =>
+        {
+            Some(doctor_popup(
+                "Finish Approvals on polymarket.com",
+                summary.message.clone(),
+            ))
+        }
+        "incomplete" => Some(doctor_popup("Finish Wallet Setup", summary.message.clone())),
+        _ => None,
+    }
+}
+
+fn doctor_fixed_item_label(key: &str) -> &'static str {
+    match key {
+        "eoa_wallet" => "EOA Wallet",
+        "wallet_address_format" => "Wallet Address Format",
+        _ => "Setup",
+    }
+}
+
+const WALLET_CHECK_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Runs `evpoly-bot --wallet-check` for the saved profile with the same env a
+/// normal start gets. The generated env file is removed again right after it is
+/// read, before the runtime starts.
+async fn run_profile_wallet_check(
+    app: &AppHandle,
+    auth: &AuthState,
+    data_dir: &Path,
+    profile: &Profile,
+) -> wallet_check::WalletCheckSummary {
+    let env_vars = {
+        let auth_guard = match auth.lock() {
+            Ok(guard) => guard,
+            Err(err) => return wallet_check::wallet_check_spawn_error(&err.to_string()),
+        };
+        let env_path = match build_runtime_paths_for_profile(profile, &auth_guard, data_dir) {
+            Ok((env_path, _)) => env_path,
+            Err(err) => return wallet_check::wallet_check_spawn_error(&err),
+        };
+        let pairs = bot_manager::read_env_file_pairs(&env_path);
+        config_io::cleanup_env_file(&env_path);
+        match pairs {
+            Ok(pairs) => pairs,
+            Err(err) => return wallet_check::wallet_check_spawn_error(&err),
+        }
+    };
+    match bot_manager::run_wallet_check_sidecar(
+        app,
+        env_vars,
+        &data_dir.to_path_buf(),
+        WALLET_CHECK_TIMEOUT,
+    )
+    .await
+    {
+        Ok(run) => wallet_check::parse_wallet_check_run(&run),
+        Err(err) => wallet_check::wallet_check_spawn_error(&err),
+    }
 }
 
 fn normalize_symbols(symbols: &[String]) -> Vec<String> {
@@ -2862,7 +3085,6 @@ fn profile_to_desktop_config(profile: &Profile, auth: &AppAuth) -> Result<Value,
         "proxy_wallet": profile.proxy_wallet_address.clone(),
         "deposit_wallet": profile.deposit_wallet_address.clone(),
         "sig_type": profile.signature_type,
-        "magic_managed_profile": profile.signature_type == 3 && is_magic_managed_profile_name(&profile.name),
         "weekend_policy": normalize_weekend_policy(strategy.get(WEEKEND_POLICY_ENV_KEY).and_then(Value::as_str)),
         "symbols": symbols,
         "strategies": {
@@ -4595,6 +4817,7 @@ fn create_profile(
         .unwrap_or_default()
         .trim()
         .to_string();
+    normalize_desktop_wallet_addresses(&mut default_config)?;
     let (
         strategy_config,
         sizing_config,
@@ -5041,6 +5264,7 @@ async fn prepare_active_profile_runtime_paths(
         let value = profile_to_desktop_config(&profile, &auth_guard)?;
         serde_json::from_value::<DesktopConfig>(value).map_err(|e| e.to_string())?
     };
+    normalize_desktop_wallet_addresses(&mut config)?;
     let fixed_keys = ensure_local_wallet_config(&mut config).await?;
     let (env_path, config_path) =
         save_profile_and_build_runtime(profiles, auth, data_dir, &mut profile, &config)?;
@@ -5072,6 +5296,7 @@ async fn save_config(
         let pm = profiles.lock().map_err(|e| e.to_string())?;
         pm.get_profile(&profile_id).ok_or("profile not found")?
     };
+    normalize_desktop_wallet_addresses(&mut config)?;
     if generate_credentials.unwrap_or(true) {
         ensure_local_wallet_config(&mut config).await?;
     }
@@ -5175,19 +5400,29 @@ async fn run_setup_doctor(
             fixed_keys.push("eoa_wallet".to_string());
         }
     }
+    let addresses_before = (config.deposit_wallet.clone(), config.proxy_wallet.clone());
+    if normalize_desktop_wallet_addresses(&mut config).is_ok()
+        && addresses_before != (config.deposit_wallet.clone(), config.proxy_wallet.clone())
+    {
+        fixed_keys.push("wallet_address_format".to_string());
+    }
 
     config_changed |= !fixed_keys.is_empty();
     let final_audit = audit_setup_doctor(&config);
     let mut items = final_audit.items.clone();
     mark_fixed_doctor_items(&mut items, &fixed_keys);
     mark_failed_generated_doctor_items(&mut items, &final_audit.missing_generated_keys);
-
-    if !config_changed
-        && fixed_keys.is_empty()
-        && final_audit.missing_user_labels.is_empty()
-        && final_audit.missing_generated_labels.is_empty()
-    {
-        return Ok(doctor_result("ready", items, None, bot_was_running, false));
+    for key in &fixed_keys {
+        if !items.iter().any(|item| &item.key == key) {
+            let label = doctor_fixed_item_label(key);
+            items.push(doctor_item(
+                key,
+                label,
+                "fixed",
+                format!("{label} regenerated automatically."),
+                None,
+            ));
+        }
     }
 
     let mut env_path: Option<PathBuf> = None;
@@ -5242,38 +5477,49 @@ async fn run_setup_doctor(
         bot_restarted = true;
     }
 
+    let wallet_check = run_profile_wallet_check(&app, &auth, &data_dir.0, &profile).await;
+    items.push(wallet_check_doctor_item(&wallet_check));
+
     append_desktop_debug_line(
         &data_dir.0,
         "DOCTOR",
         format!(
-            "setup doctor completed profile={} fixed={} config_changed={} bot_restarted={}",
+            "setup doctor completed profile={} fixed={} config_changed={} bot_restarted={} wallet_check={} wallet_check_exit={}",
             profile.id,
             fixed_keys.len(),
             config_changed,
-            bot_restarted
+            bot_restarted,
+            wallet_check.state,
+            wallet_check
+                .exit_code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "none".to_string())
         )
         .as_str(),
     );
 
-    if !final_audit.missing_user_labels.is_empty()
-        || !final_audit.missing_generated_labels.is_empty()
-    {
-        return Ok(doctor_result(
+    let audit_needs_you = !final_audit.missing_user_labels.is_empty()
+        || !final_audit.missing_generated_labels.is_empty();
+    let (status, popup) = if wallet_check.state == "error" {
+        ("needs_you", wallet_check_popup(&wallet_check))
+    } else if audit_needs_you {
+        let check_popup = wallet_check_popup(&wallet_check)
+            .filter(|_| wallet_check.approvals_complete == Some(false));
+        (
             "needs_you",
-            items,
-            Some(doctor_needs_you_popup(&final_audit)),
-            bot_was_running,
-            bot_restarted,
-        ));
-    }
+            check_popup.or_else(|| Some(doctor_needs_you_popup(&final_audit))),
+        )
+    } else if wallet_check.needs_user() {
+        ("needs_you", wallet_check_popup(&wallet_check))
+    } else if config_changed {
+        ("fixed", None)
+    } else {
+        ("ready", None)
+    };
 
-    Ok(doctor_result(
-        "fixed",
-        items,
-        None,
-        bot_was_running,
-        bot_restarted,
-    ))
+    let mut result = doctor_result(status, items, popup, bot_was_running, bot_restarted);
+    result.wallet_check = Some(wallet_check);
+    Ok(result)
 }
 
 #[tauri::command]
@@ -6650,10 +6896,12 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        active_profile_bot_state, activity_trade_price, default_desktop_config,
+        active_profile_bot_state, activity_trade_price, audit_setup_doctor, default_desktop_config,
         desktop_config_to_profile_payload, gamma_market_metadata_batch_url, merge_config_object,
-        merge_desktop_secrets, polymarket_funders_from_private_key, profile_to_desktop_config,
-        remove_legacy_premarket_ladder_keys, simulation_mode_from_profile, DesktopConfig,
+        merge_desktop_secrets, normalize_desktop_wallet_addresses, normalize_evm_address,
+        polymarket_funders_from_private_key, profile_to_desktop_config,
+        remove_legacy_premarket_ladder_keys, simulation_mode_from_profile,
+        wallet_check_doctor_item, wallet_check_popup, DesktopConfig,
         PREMARKET_AGGRESSIVE_BIAS_PCT_ENV_KEY, PREMARKET_LADDER_MODE_ENV_KEY_5M,
         PREMARKET_LADDER_MODE_ENV_KEY_NON_M5, PREMARKET_LADDER_MODE_ENV_KEY_NON_M5_LEGACY,
         PREMARKET_LADDER_MODE_ENV_KEY_SHARED, PREMARKET_SAFE_BIAS_PCT_ENV_KEY,
@@ -6724,12 +6972,19 @@ mod tests {
         assert!(!url.contains("0xaaa%2C0xbbb"));
     }
 
+    // EIP-55 test vectors from the EIP itself.
+    const EIP55_A: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+    const EIP55_B: &str = "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359";
+    const TEST_PRIVATE_KEY: &str =
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+    const TEST_PRIVATE_KEY_EOA: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
+
     #[test]
-    fn imported_deposit_profile_does_not_use_magic_reconcile_gate() {
+    fn imported_deposit_profile_round_trips_without_magic_fields() {
         let mut profile = profile_with_simulation(None);
-        profile.name = "Imported 0x0e77...8e08".to_string();
+        profile.name = "Imported 0x5aAe...eAed".to_string();
         profile.proxy_wallet_address.clear();
-        profile.deposit_wallet_address = "0x2277c18fB73d4cFBD61384bE80eF9339A9496604".to_string();
+        profile.deposit_wallet_address = EIP55_B.to_string();
         profile.wallet_address = profile.deposit_wallet_address.clone();
         profile.signature_type = 3;
         let auth = AppAuth::new(std::env::temp_dir().join("evpoly-test-auth-imported-deposit"));
@@ -6737,27 +6992,228 @@ mod tests {
         let value = profile_to_desktop_config(&profile, &auth).expect("profile to desktop config");
         let config: DesktopConfig = serde_json::from_value(value.clone()).expect("desktop config");
 
-        assert_eq!(value["magic_managed_profile"], serde_json::json!(false));
+        assert!(value.get("magic_managed_profile").is_none());
         assert_eq!(config.sig_type, 3);
         assert_eq!(config.deposit_wallet, profile.deposit_wallet_address);
     }
 
     #[test]
-    fn existing_magic_profile_never_calls_removed_bridge() {
+    fn evm_address_normalizes_any_case_to_eip55() {
+        assert_eq!(
+            normalize_evm_address(&EIP55_A.to_ascii_lowercase()).as_deref(),
+            Ok(EIP55_A)
+        );
+        let upper = format!("0x{}", EIP55_B[2..].to_ascii_uppercase());
+        assert_eq!(normalize_evm_address(&upper).as_deref(), Ok(EIP55_B));
+        assert_eq!(
+            normalize_evm_address(&format!("  {EIP55_A}\n")).as_deref(),
+            Ok(EIP55_A)
+        );
+        assert_eq!(
+            normalize_evm_address(&format!("0X{}", &EIP55_A[2..])).as_deref(),
+            Ok(EIP55_A)
+        );
+    }
+
+    #[test]
+    fn evm_address_rejects_bad_format_and_bad_checksum() {
+        assert!(normalize_evm_address("").is_err());
+        assert!(normalize_evm_address("5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed").is_err());
+        assert!(normalize_evm_address("0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAe").is_err());
+        assert!(normalize_evm_address("0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAedd").is_err());
+        assert!(normalize_evm_address("0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAeZ").is_err());
+        // One letter flipped in a checksummed (mixed-case) address is a typo.
+        let err = normalize_evm_address("0x5AAeb6053F3E94C9b9A09f33669435E7Ef1BeAed")
+            .expect_err("bad checksum");
+        assert!(err.contains("checksum"));
+    }
+
+    #[test]
+    fn desktop_wallet_addresses_normalize_for_every_wallet_type() {
+        let mut deposit = default_desktop_config(String::new(), String::new(), 3);
+        deposit.deposit_wallet = EIP55_B.to_ascii_lowercase();
+        normalize_desktop_wallet_addresses(&mut deposit).expect("deposit normalizes");
+        assert_eq!(deposit.deposit_wallet, EIP55_B);
+
+        for sig_type in [1u8, 2u8] {
+            let mut proxy =
+                default_desktop_config(String::new(), EIP55_A.to_ascii_lowercase(), sig_type);
+            normalize_desktop_wallet_addresses(&mut proxy).expect("proxy normalizes");
+            assert_eq!(proxy.proxy_wallet, EIP55_A);
+        }
+
+        let mut eoa = default_desktop_config(String::new(), "not-an-address".to_string(), 0);
+        normalize_desktop_wallet_addresses(&mut eoa).expect("inactive fields stay lenient");
+        assert_eq!(eoa.proxy_wallet, "not-an-address");
+
+        let mut bad_deposit = default_desktop_config(String::new(), String::new(), 3);
+        bad_deposit.deposit_wallet = "0x1234".to_string();
+        let err =
+            normalize_desktop_wallet_addresses(&mut bad_deposit).expect_err("invalid deposit");
+        assert!(err.starts_with("Deposit wallet address is not valid"));
+
+        let mut empty_deposit = default_desktop_config(String::new(), String::new(), 3);
+        normalize_desktop_wallet_addresses(&mut empty_deposit).expect("empty stays allowed");
+        assert!(empty_deposit.deposit_wallet.is_empty());
+    }
+
+    #[test]
+    fn deposit_profile_env_uses_signature_type_three_and_deposit_address() {
+        let mut config = default_desktop_config(String::new(), String::new(), 3);
+        config.deposit_wallet = EIP55_B.to_ascii_lowercase();
+        normalize_desktop_wallet_addresses(&mut config).expect("normalize");
+        let (strategy_config, sizing_config, _, eoa, proxy, deposit, sig_type) =
+            desktop_config_to_profile_payload(&config);
         let mut profile = profile_with_simulation(None);
-        profile.name = "Magic degenape88+55911".to_string();
-        profile.proxy_wallet_address.clear();
-        profile.deposit_wallet_address = "0xb094bDB5BA4B20bbfeF1EBf1008DA289481b0D1d".to_string();
-        profile.wallet_address = profile.deposit_wallet_address.clone();
-        profile.signature_type = 3;
-        let auth = AppAuth::new(std::env::temp_dir().join("evpoly-test-auth-magic-deposit"));
+        profile.strategy_config = strategy_config;
+        profile.sizing_config = sizing_config;
+        profile.eoa_wallet_address = eoa;
+        profile.proxy_wallet_address = proxy;
+        profile.deposit_wallet_address = deposit;
+        profile.wallet_address.clear();
+        profile.signature_type = sig_type;
+        profile.normalize_wallet_fields();
 
-        let value = profile_to_desktop_config(&profile, &auth).expect("profile to desktop config");
-        let config: DesktopConfig = serde_json::from_value(value.clone()).expect("desktop config");
+        let data_dir =
+            std::env::temp_dir().join(format!("evpoly-test-deposit-env-{}", std::process::id()));
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let secrets =
+            HashMap::from([("POLY_PRIVATE_KEY".to_string(), TEST_PRIVATE_KEY.to_string())]);
+        let env_path = config_io::generate_env_file(&profile, &secrets, &data_dir).expect("env");
+        let env = std::fs::read_to_string(&env_path).expect("read env");
+        config_io::cleanup_env_file(&env_path);
+        let _ = std::fs::remove_dir_all(&data_dir);
 
-        assert_eq!(value["magic_managed_profile"], serde_json::json!(true));
-        assert_eq!(config.sig_type, 3);
-        assert_eq!(config.deposit_wallet, profile.deposit_wallet_address);
+        assert!(env.lines().any(|line| line == "POLY_SIGNATURE_TYPE=3"));
+        assert!(env
+            .lines()
+            .any(|line| line == format!("POLY_DEPOSIT_WALLET_ADDRESS={EIP55_B}")));
+        assert!(env
+            .lines()
+            .any(|line| line == format!("POLY_FUNDER_WALLET_ADDRESS={EIP55_B}")));
+    }
+
+    fn doctor_config(sig_type: u8) -> DesktopConfig {
+        let mut config = default_desktop_config(String::new(), String::new(), sig_type);
+        config.private_key = TEST_PRIVATE_KEY.to_string();
+        config.eoa_wallet = TEST_PRIVATE_KEY_EOA.to_ascii_lowercase();
+        config.relayer_api_key = "relayer-key".to_string();
+        config.relayer_api_key_address = TEST_PRIVATE_KEY_EOA.to_string();
+        config
+    }
+
+    fn doctor_item_status<'a>(audit: &'a super::SetupDoctorAudit, key: &str) -> Option<&'a str> {
+        audit
+            .items
+            .iter()
+            .find(|item| item.key == key)
+            .map(|item| item.status.as_str())
+    }
+
+    #[test]
+    fn doctor_checks_deposit_wallet_presence_validity_and_owner() {
+        let missing = audit_setup_doctor(&doctor_config(3));
+        assert_eq!(
+            doctor_item_status(&missing, "deposit_wallet"),
+            Some("missing_user")
+        );
+        assert!(missing
+            .blocking_user_labels
+            .contains(&"Deposit Wallet".to_string()));
+
+        let mut invalid = doctor_config(3);
+        invalid.deposit_wallet = "0x1234".to_string();
+        let audit = audit_setup_doctor(&invalid);
+        assert_eq!(
+            doctor_item_status(&audit, "deposit_wallet"),
+            Some("missing_user")
+        );
+        assert!(audit
+            .items
+            .iter()
+            .any(|item| item.key == "deposit_wallet" && item.message.contains("not valid")));
+
+        let mut signer = doctor_config(3);
+        signer.deposit_wallet = TEST_PRIVATE_KEY_EOA.to_string();
+        let audit = audit_setup_doctor(&signer);
+        assert_eq!(
+            doctor_item_status(&audit, "deposit_wallet"),
+            Some("missing_user")
+        );
+        assert!(!audit.blocking_user_labels.is_empty());
+
+        let mut lowercase = doctor_config(3);
+        lowercase.deposit_wallet = EIP55_B.to_ascii_lowercase();
+        let audit = audit_setup_doctor(&lowercase);
+        assert!(audit.blocking_user_labels.is_empty());
+        assert_eq!(
+            doctor_item_status(&audit, "wallet_address_format"),
+            Some("missing_generated")
+        );
+
+        let mut ready = doctor_config(3);
+        ready.deposit_wallet = EIP55_B.to_string();
+        let audit = audit_setup_doctor(&ready);
+        assert_eq!(doctor_item_status(&audit, "setup_ready"), Some("ok"));
+    }
+
+    #[test]
+    fn doctor_warns_about_relayer_key_only_for_smart_wallets() {
+        for sig_type in [1u8, 2u8, 3u8] {
+            let mut config = doctor_config(sig_type);
+            config.proxy_wallet = EIP55_A.to_string();
+            config.deposit_wallet = EIP55_B.to_string();
+            config.relayer_api_key.clear();
+            let audit = audit_setup_doctor(&config);
+            assert_eq!(
+                doctor_item_status(&audit, "relayer_api_key"),
+                Some("missing_user"),
+                "sig_type {sig_type}"
+            );
+            assert!(audit.blocking_user_labels.is_empty(), "sig_type {sig_type}");
+        }
+
+        let mut eoa = doctor_config(0);
+        eoa.relayer_api_key.clear();
+        eoa.relayer_api_key_address.clear();
+        let audit = audit_setup_doctor(&eoa);
+        assert_eq!(doctor_item_status(&audit, "relayer_api_key"), None);
+        assert_eq!(doctor_item_status(&audit, "setup_ready"), Some("ok"));
+    }
+
+    #[test]
+    fn wallet_check_results_map_to_doctor_items_and_popups() {
+        use crate::wallet_check::{parse_wallet_check_run, WalletCheckRun};
+
+        let incomplete = parse_wallet_check_run(&WalletCheckRun {
+            exit_code: Some(2),
+            stdout: r#"{"ok":false,"wallet_type":"deposit","clob_auth":"ok","approvals":{"complete":false,"missing":["ExchangeV3"]},"relayer_key":"present","errors":[]}"#.to_string(),
+            timed_out: false,
+        });
+        assert_eq!(wallet_check_doctor_item(&incomplete).status, "missing_user");
+        assert_eq!(
+            wallet_check_popup(&incomplete).map(|popup| popup.title),
+            Some("Finish Approvals on polymarket.com".to_string())
+        );
+
+        let old_sidecar = parse_wallet_check_run(&WalletCheckRun {
+            exit_code: Some(2),
+            stdout: String::new(),
+            timed_out: false,
+        });
+        assert_eq!(wallet_check_doctor_item(&old_sidecar).status, "skipped");
+        assert!(wallet_check_popup(&old_sidecar).is_none());
+
+        let failed = parse_wallet_check_run(&WalletCheckRun {
+            exit_code: Some(1),
+            stdout: r#"{"ok":false,"clob_auth":"failed","errors":[]}"#.to_string(),
+            timed_out: false,
+        });
+        assert_eq!(wallet_check_doctor_item(&failed).status, "failed");
+        assert_eq!(
+            wallet_check_popup(&failed).map(|popup| popup.title),
+            Some("Wallet Check Failed".to_string())
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ import type {
   StrategySettings,
   WeekendPolicy,
 } from "./tauri-commands";
+import { DEFAULT_SIGNATURE_TYPE } from "./wallet-setup";
 
 export const CORE_SYMBOLS = ["BTC", "ETH", "SOL", "XRP"] as const;
 export const EXTRA_SYMBOLS = ["DOGE", "BNB", "HYPE"] as const;
@@ -350,7 +351,8 @@ export const DEFAULT_CONFIG: BotConfig = {
   eoa_wallet: "",
   proxy_wallet: "",
   deposit_wallet: "",
-  sig_type: 1,
+  // New profiles default to Polymarket's Deposit Wallet; saved profiles keep their type.
+  sig_type: DEFAULT_SIGNATURE_TYPE,
   weekend_policy: "off",
   symbols: ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"],
   strategies: {

@@ -15,6 +15,7 @@ import {
   exportConfig,
   getGeoAccessStatus,
   getSavedConfig,
+  runSetupDoctor,
   saveConfig,
   type BotConfig,
 } from "./tauri-commands";
@@ -300,6 +301,35 @@ describe("tauri command payload contracts", () => {
       currentPassword: "desktop-pass",
       current_password: "desktop-pass",
     });
+  });
+
+  it("runs Setup Doctor (including the runtime wallet check) without payload", async () => {
+    invokeMock.mockResolvedValue({
+      status: "needs_you",
+      items: [],
+      fixed_count: 0,
+      missing_user_count: 1,
+      bot_was_running: false,
+      bot_restarted: false,
+      wallet_check: {
+        state: "unsupported",
+        message: "older runtime",
+        exit_code: 2,
+        version: null,
+        wallet_type: null,
+        signer: null,
+        funder: null,
+        clob_auth: null,
+        collateral_usd: null,
+        approvals_complete: null,
+        missing_approvals: [],
+        relayer_key: null,
+        errors: [],
+      },
+    });
+    const result = await runSetupDoctor();
+    expect(invokeMock).toHaveBeenCalledWith("run_setup_doctor");
+    expect(result.wallet_check?.state).toBe("unsupported");
   });
 
   it("requests geo access status without payload", async () => {

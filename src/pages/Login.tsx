@@ -17,9 +17,9 @@ import {
   verifyPassword,
 } from "../lib/tauri-commands";
 import { useAppContext } from "../App";
+import { DEFAULT_SIGNATURE_TYPE } from "../lib/wallet-setup";
 
 const DEFAULT_PROFILE_NAME = "Main Profile";
-const DEFAULT_SIGNATURE_TYPE = 1;
 
 function AuthShell({
   badge,

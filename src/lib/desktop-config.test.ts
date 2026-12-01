@@ -1,22 +1,50 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_CONFIG,
-  VISIBLE_STRATEGIES,
+  STRATEGIES,
   mergeConfig,
   strategyControlSuffix,
   strategySizeValue,
+  strategySummary,
   updateStrategySize,
 } from "./desktop-config";
 import type { BotConfig } from "./tauri-commands";
 
 describe("desktop config strategy defaults", () => {
-  it("hides retired strategies and disables them for new and saved profiles", () => {
-    const restored = mergeConfig({ strategies: { endgame: true, evcurve: true, session_band: true } } as Partial<BotConfig>);
-    for (const key of ["endgame", "evcurve", "session_band"] as const) {
-      expect(DEFAULT_CONFIG.strategies[key]).toBe(false);
-      expect(restored.strategies[key]).toBe(false);
-      expect(VISIBLE_STRATEGIES.some((strategy) => strategy.key === key)).toBe(false);
-    }
+  it("lists only the live strategies", () => {
+    expect(STRATEGIES.map((strategy) => strategy.key)).toEqual(["premarket", "evsnipe", "mm_sport"]);
+    expect(Object.keys(DEFAULT_CONFIG.strategies).sort()).toEqual(["evsnipe", "mm_sport", "premarket"]);
+    expect(Object.keys(DEFAULT_CONFIG.strategy_settings).sort()).toEqual([
+      "evsnipe",
+      "mm_sport",
+      "premarket",
+    ]);
+    expect(DEFAULT_CONFIG.strategies).toEqual({ premarket: true, evsnipe: true, mm_sport: false });
+  });
+
+  it("drops retired strategy toggles from old saved profiles", () => {
+    const restored = mergeConfig({
+      strategies: {
+        premarket: false,
+        evsnipe: true,
+        mm_sport: true,
+        endgame: true,
+        evcurve: true,
+        session_band: true,
+        mm_rewards: true,
+      },
+    } as unknown as Partial<BotConfig>);
+    expect(restored.strategies).toEqual({ premarket: false, evsnipe: true, mm_sport: true });
+  });
+
+  it("has no EVSnipe strike window setting (the runtime fixes it)", () => {
+    expect("strike_window_pct" in DEFAULT_CONFIG.strategy_settings.evsnipe).toBe(false);
+  });
+
+  it("describes Premarket and MM 2.0 without retired alpha wording", () => {
+    expect(strategySummary("premarket")).toContain("ladder");
+    expect(strategySummary("premarket")).not.toContain("crowd");
+    expect(strategySummary("mm_sport")).not.toMatch(/alpha/i);
   });
 });
 
@@ -150,7 +178,6 @@ describe("desktop config MM 2.0 sizing profiles", () => {
   it("falls back missing Non-S sizing fields to Sport values", () => {
     const merged = mergeConfig({
       mm_tuning: {
-        rewards_min_share_multiple: 1,
         sport_quote_size_multiplier: 2,
       },
       strategy_settings: {

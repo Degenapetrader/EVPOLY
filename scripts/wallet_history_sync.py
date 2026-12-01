@@ -50,6 +50,37 @@ MM_DUST_SELL_MAX_SHARES = float(os.getenv("EVPOLY_MM_DUST_SELL_MAX_SHARES", "25"
 MM_DUST_SELL_SCAN_LIMIT = int(os.getenv("EVPOLY_MM_DUST_SELL_SCAN_LIMIT", "2000"))
 MM_DUST_SELL_MAX_ORDERS = int(os.getenv("EVPOLY_MM_DUST_SELL_MAX_ORDERS", "12"))
 MM_DUST_SELL_TIMEOUT_SEC = float(os.getenv("EVPOLY_MM_DUST_SELL_TIMEOUT_SEC", "45"))
+# Data API v1 retired on 2 Nov 2026 (HTTP 410). v2 rows are snake_case; the v1 camelCase
+# names this script reads are added to every row (the v2 value wins).
+DATA_API_USER_AGENT = "api-client/1.0"
+DATA_API_MAX_PAGES = 100
+POSITION_V1_ALIASES: Tuple[Tuple[str, str], ...] = (
+    ("proxy_wallet", "proxyWallet"),
+    ("token_id", "asset"),
+    ("condition_id", "conditionId"),
+    ("current_size", "size"),
+    ("avg_price", "avgPrice"),
+    ("entry_cost_usdc", "initialValue"),
+    ("current_value", "currentValue"),
+    ("current_price", "curPrice"),
+    ("unrealized_pnl", "cashPnl"),
+    ("realized_pnl", "realizedPnl"),
+    ("negative_risk", "negativeRisk"),
+    ("event_slug", "eventSlug"),
+    ("outcome_index", "outcomeIndex"),
+    ("opposite_outcome", "oppositeOutcome"),
+    ("opposite_token_id", "oppositeAsset"),
+    ("end_date", "endDate"),
+)
+ACTIVITY_V1_ALIASES: Tuple[Tuple[str, str], ...] = (
+    ("proxy_wallet", "proxyWallet"),
+    ("condition_id", "conditionId"),
+    ("token_id", "asset"),
+    ("usdc_size", "usdcSize"),
+    ("transaction_hash", "transactionHash"),
+    ("outcome_index", "outcomeIndex"),
+    ("event_slug", "eventSlug"),
+)
 
 
 @dataclass
@@ -80,11 +111,18 @@ def now_ms() -> int:
 def load_wallet_from_env_or_args(wallet_arg: Optional[str]) -> str:
     if wallet_arg and wallet_arg.strip():
         return wallet_arg.strip().lower()
-    for key in ("POLY_PROXY_WALLET_ADDRESS", "EVPOLY_WALLET_SYNC_ADDRESS"):
+    for key in (
+        "POLY_PROXY_WALLET_ADDRESS",
+        "EVPOLY_WALLET_SYNC_ADDRESS",
+        "POLY_FUNDER_WALLET_ADDRESS",
+        "POLY_DEPOSIT_WALLET_ADDRESS",
+    ):
         value = os.getenv(key, "").strip()
         if value:
             return value.lower()
-    raise RuntimeError("wallet address missing. set POLY_PROXY_WALLET_ADDRESS or pass --wallet")
+    raise RuntimeError(
+        "wallet address missing. set POLY_PROXY_WALLET_ADDRESS or POLY_DEPOSIT_WALLET_ADDRESS or pass --wallet"
+    )
 
 
 def new_session() -> requests.Session:
@@ -93,24 +131,73 @@ def new_session() -> requests.Session:
     return s
 
 
-def fetch_json(session: requests.Session, url: str, params: Optional[Dict[str, Any]] = None) -> Any:
-    resp = session.get(url, params=params, timeout=REQUEST_TIMEOUT_SEC)
-    resp.raise_for_status()
-    return resp.json()
+def with_v1_aliases(row: Any, aliases: Tuple[Tuple[str, str], ...]) -> Optional[Dict[str, Any]]:
+    if not isinstance(row, dict):
+        return None
+    out = dict(row)
+    for v2_key, v1_key in aliases:
+        if v2_key in row:
+            out[v1_key] = row[v2_key]
+    return out
+
+
+def fetch_data_api_v2(
+    session: requests.Session,
+    path: str,
+    params: Dict[str, Any],
+    first_page_limit: Optional[int],
+    max_rows: Optional[int],
+) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    cursor: Optional[str] = None
+    seen_cursors = set()
+    for _ in range(DATA_API_MAX_PAGES):
+        page_params = dict(params)
+        if cursor:
+            page_params["cursor"] = cursor
+        elif first_page_limit is not None:
+            page_params["limit"] = first_page_limit
+        resp = session.get(
+            f"{DATA_API_BASE}{path}",
+            params=page_params,
+            headers={"User-Agent": DATA_API_USER_AGENT},
+            timeout=REQUEST_TIMEOUT_SEC,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, list):
+            raise RuntimeError(f"unexpected Data API v2 {path} response shape")
+        rows.extend(r for r in data if isinstance(r, dict))
+        if max_rows is not None and len(rows) >= max_rows:
+            return rows[:max_rows]
+        pagination = payload.get("pagination") or {}
+        next_cursor = pagination.get("next_cursor")
+        if pagination.get("has_more") is False or not next_cursor:
+            return rows
+        if next_cursor in seen_cursors:
+            raise RuntimeError(f"repeated Data API v2 {path} cursor")
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    raise RuntimeError(f"Data API v2 {path} exceeded {DATA_API_MAX_PAGES} pages")
 
 
 def fetch_wallet_positions(session: requests.Session, wallet: str) -> List[Dict[str, Any]]:
-    payload = fetch_json(session, f"{DATA_API_BASE}/positions", {"user": wallet})
-    if isinstance(payload, list):
-        return payload
-    return []
+    # Same one-token threshold as v1, archived winners included; status OPEN also lists REDEEMABLE.
+    rows = fetch_data_api_v2(
+        session,
+        "/v2/positions",
+        {"user": wallet, "filter_type": "TOKENS", "filter_amount": 1, "include_archived": "true"},
+        None,
+        None,
+    )
+    return [r for r in (with_v1_aliases(row, POSITION_V1_ALIASES) for row in rows) if r]
 
 
 def fetch_wallet_activity(session: requests.Session, wallet: str, limit: int) -> List[Dict[str, Any]]:
-    payload = fetch_json(session, f"{DATA_API_BASE}/activity", {"user": wallet, "limit": max(1, limit)})
-    if isinstance(payload, list):
-        return payload
-    return []
+    capped = min(max(1, limit), 1000)
+    rows = fetch_data_api_v2(session, "/v2/activity", {"user": wallet}, capped, capped)
+    return [r for r in (with_v1_aliases(row, ACTIVITY_V1_ALIASES) for row in rows) if r]
 
 
 def parse_best_levels(book: Any) -> Tuple[Optional[float], Optional[float]]:

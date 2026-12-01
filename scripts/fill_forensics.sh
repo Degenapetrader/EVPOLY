@@ -355,14 +355,14 @@ echo
 
 echo "== Public Trade Tape (data-api, window +/- ${WINDOW_SEC}s) =="
 set +e
-tape_json="$(curl -fsS "https://data-api.polymarket.com/trades?market=$condition_id&limit=2000")"
+tape_json="$(curl -fsS -A "api-client/1.0" "https://data-api.polymarket.com/v2/trades?condition=$condition_id&limit=1000")"
 tape_rc=$?
 set -e
 if [[ "$tape_rc" -ne 0 ]]; then
   echo "warning: data-api unavailable"
 else
   tape_rows="$(echo "$tape_json" | jq -r --argjson from "$from_s" --argjson to "$to_s" '
-    [.[] | select(.timestamp >= $from and .timestamp <= $to)]
+    [(.data // [])[] | select(.timestamp >= $from and .timestamp <= $to)]
     | sort_by(.timestamp)
     | .[]
     | "\(.timestamp)\t\(.outcome // "n/a")\t\(.side // "n/a")\tprice=\(.price // "n/a")\tsize=\(.size // "n/a")"

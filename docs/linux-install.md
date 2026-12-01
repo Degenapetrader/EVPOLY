@@ -66,8 +66,8 @@ Copy and paste these commands exactly:
 
 ```bash
 cd /root
-wget https://github.com/Degenapetrader/EVPOLY/releases/download/Linux-v1.0.40/EVPoly_1.0.40_amd64.deb -O EVPoly_1.0.40_amd64.deb
-apt update && apt install -y ./EVPoly_1.0.40_amd64.deb
+wget https://github.com/Degenapetrader/EVPOLY/releases/download/Linux-v2.7.0/EVPoly_2.7.0_amd64.deb -O EVPoly_2.7.0_amd64.deb
+apt update && apt install -y ./EVPoly_2.7.0_amd64.deb
 ```
 
 That install will automatically:
@@ -134,13 +134,13 @@ You only need to do that manual upgrade once to move onto the new honest Linux u
 If you are already inside the Ubuntu desktop on the VPS:
 
 1. Open the browser
-2. Download the latest file named like `EVPoly_1.0.40_amd64.deb`
+2. Download the latest file named like `EVPoly_2.7.0_amd64.deb`
 3. Open `Terminal`
 4. Run:
 
 ```bash
 cd ~/Downloads
-sudo apt install ./EVPoly_1.0.40_amd64.deb
+sudo apt install ./EVPoly_2.7.0_amd64.deb
 ```
 
 After install finishes:
@@ -154,8 +154,8 @@ If you prefer to update from a Windows laptop over SSH:
 
 ```bash
 cd /root
-wget https://github.com/Degenapetrader/EVPOLY/releases/download/Linux-v1.0.40/EVPoly_1.0.40_amd64.deb -O EVPoly_1.0.40_amd64.deb
-apt update && apt install -y ./EVPoly_1.0.40_amd64.deb
+wget https://github.com/Degenapetrader/EVPOLY/releases/download/Linux-v2.7.0/EVPoly_2.7.0_amd64.deb -O EVPoly_2.7.0_amd64.deb
+apt update && apt install -y ./EVPoly_2.7.0_amd64.deb
 ```
 
 After that:
@@ -195,7 +195,7 @@ Run:
 
 ```bash
 apt update
-apt install -y ./EVPoly_1.0.40_amd64.deb
+apt install -y ./EVPoly_2.7.0_amd64.deb
 ```
 
 ## If EVPoly Opens But The Bot Does Not Start

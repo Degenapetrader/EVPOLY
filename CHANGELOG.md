@@ -1,5 +1,17 @@
 # EVPoly Linux Changelog
 
+## 2.7.0 — 2026-12-01
+
+- Wallet setup supports every Polymarket wallet type: Deposit Wallet (signature type 3), Proxy (1), Safe (2) and EOA (0). New profiles default to Deposit Wallet, Polymarket's default since May 2026; existing profiles keep their saved type. EVPoly still only imports an existing account's private key and never creates wallets.
+- Deposit Wallet profiles take the wallet address from polymarket.com in any letter case; the app saves it in EIP-55 checksum form and passes it to the runtime as `POLY_DEPOSIT_WALLET_ADDRESS` with `POLY_SIGNATURE_TYPE=3`. A mixed-case address with a wrong checksum is rejected as a likely typo.
+- Setup and import screens give short per-type guidance: where to copy the address and export the key, the Relayer API key (polymarket.com -> Settings -> API Keys) for automatic on-chain actions of smart wallets, and that approvals are done on polymarket.com.
+- Setup Doctor now checks Deposit Wallet profiles on Linux too: the deposit wallet address must be present, valid and not the signer address; address case is normalized; a missing Relayer API key is reported for Deposit, Proxy and Safe wallets. Doctor also runs the bundled runtime's `--wallet-check` (no orders, no transactions) to show ready, setup incomplete (missing approvals) or error. An older runtime without the check is shown as "check not available".
+- Portfolio value, positions, activity and wallet sync move from the retired Data API v1 (HTTP 410 since 2 Nov 2026) to the Data API v2 routes.
+- Maker rewards on Home work for Deposit Wallet profiles (signature type 3), and the CLOB L2 request signature now covers the path only, as Polymarket documents.
+- Official deposit (bridge) addresses are only requested for the wallet the bot trades from, never the signer address of a smart wallet.
+- Removed dead Magic-era leftovers (the unused `magic_managed_profile` flag and the old Magic wallet plan document).
+- Bumped the Linux app/updater version to 2.7.0 and refreshed the install guide's package file names.
+
 ## 2.6.3 — 2026-09-18
 
 - Remove Alpha and EVPOLY hosted onboarding/signing dependencies. Use direct Polymarket discovery and local private-key signing.

@@ -680,11 +680,24 @@ impl Default for Config {
 
 impl Config {
     pub fn load(path: &PathBuf) -> anyhow::Result<Self> {
+        Self::load_with(path, true)
+    }
+
+    /// Like `load`, but never writes: a missing `path` means defaults + env (+ `.env`), and an
+    /// existing file is only read. `--wallet-check` runs beside a live bot (the desktop starts it
+    /// in the profile data dir, which has no config.json) and must not create or touch files.
+    pub fn load_read_only(path: &PathBuf) -> anyhow::Result<Self> {
+        Self::load_with(path, false)
+    }
+
+    fn load_with(path: &PathBuf, persist: bool) -> anyhow::Result<Self> {
         let path_exists = path.exists();
 
         let mut config = if path_exists {
             let content = std::fs::read_to_string(path)?;
-            harden_secret_file_permissions(path)?;
+            if persist {
+                harden_secret_file_permissions(path)?;
+            }
             serde_json::from_str(&content)?
         } else {
             Config::default()
@@ -703,7 +716,7 @@ impl Config {
         // Apply env overrides to runtime config.
         config.apply_env_overrides();
 
-        if !path_exists {
+        if !path_exists && persist {
             let content = serde_json::to_string_pretty(&config)?;
             write_secret_file(path, content)?;
         }

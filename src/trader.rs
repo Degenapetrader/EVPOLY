@@ -850,9 +850,12 @@ impl Trader {
                 return None;
             }
 
+            // Data API v2 `/v2/positions` rows carry the held shares in `current_size`
+            // (`total_size` counts shares ever bought); v1 aliases are added by the API client.
             let position_size = Self::premarket_tp_value_f64(
                 row,
                 &[
+                    "current_size",
                     "size",
                     "position_size",
                     "positionSize",
@@ -878,6 +881,7 @@ impl Trader {
             let avg_entry_from_cost = Self::premarket_tp_value_f64(
                 row,
                 &[
+                    "entry_cost_usdc",
                     "cost_basis",
                     "costBasis",
                     "initial_value",
@@ -13859,13 +13863,15 @@ impl Trader {
             }
 
             // Polymarket's AutoRedeemer collects V2 positions shortly after resolution, and a
-            // zero balance on a V2 token says nothing about the result. V2 trades are therefore
-            // never closed by the zero-balance shortcut below; they settle on the market result.
+            // zero balance on a V2 token says nothing about the result.
             let is_v2_position =
                 crate::api::PolymarketApi::is_v2_position_token_id(trade.token_id.as_str());
 
-            // API-first guard: if live wallet balance is already zero, skip market/result checks and
-            // clear this pending row as already redeemed/not held.
+            // Live balance first. A zero balance after close does not close a held trade at $0:
+            // the AutoRedeemer may already have paid a V1 winner too (deposit wallets and any
+            // wallet), so every held trade settles on the market result (CLOB winner, then
+            // Gamma). Only a position that was never held (no confirmed buy, no recorded entry)
+            // is cleared here without a result.
             let live_balance_shares = match self
                 .check_balance_only_with_timeout(trade.token_id.as_str())
                 .await
@@ -13883,13 +13889,14 @@ impl Trader {
                     continue;
                 }
             };
-            if !is_v2_position && live_balance_shares <= Self::redemption_balance_epsilon_shares() {
+            let balance_zero = live_balance_shares <= Self::redemption_balance_epsilon_shares();
+            if balance_zero && !self.pending_trade_was_held(&trade) {
                 self.update_redemption_tracking_state(
                     &trade,
                     "already_redeemed",
                     None,
                     Some(0.0),
-                    Some("api_balance_zero_no_claim_required"),
+                    Some("api_balance_zero_never_held"),
                 );
                 let mut pending = self.pending_trades.lock().await;
                 if let Some(t) = pending.get_mut(key.as_str()) {
@@ -14126,7 +14133,9 @@ impl Trader {
                     !self.simulation_mode && token_winner && redeemable_live_api && !is_v2_position;
 
                 if !should_redeem {
-                    if token_winner && !redeemable_live_api && !is_v2_position {
+                    // A V1 winner with a zero balance was already paid out (AutoRedeemer or an
+                    // earlier redeem); it no longer waits for a redeemable flag.
+                    if token_winner && !redeemable_live_api && !is_v2_position && !balance_zero {
                         self.update_redemption_tracking_state(
                             &trade,
                             "pending",
@@ -14136,17 +14145,29 @@ impl Trader {
                         );
                         continue;
                     }
+                    let (redemption_state, redemption_reason) = Self::unredeemed_settlement_state(
+                        token_winner,
+                        is_v2_position,
+                        balance_zero,
+                    );
                     self.update_redemption_tracking_state(
                         &trade,
-                        "not_required",
+                        redemption_state,
                         None,
                         Some(total_value),
-                        Some(if is_v2_position && token_winner {
-                            "v2_winner_polymarket_auto_redeem"
-                        } else {
-                            "losing_token_no_claim_required"
-                        }),
+                        Some(redemption_reason),
                     );
+                    if redemption_state == "already_redeemed" && !self.simulation_mode {
+                        self.record_redemption_cashflow(
+                            &trade,
+                            "REDEMPTION_ALREADY_REDEEMED",
+                            Some(total_value),
+                            Some(settled_units),
+                            Some(token_value),
+                            None,
+                            Some(redemption_reason),
+                        );
+                    }
                     let mut pending = self.pending_trades.lock().await;
                     if let Some(t) = pending.get_mut(key.as_str()) {
                         t.sold = true;
@@ -15861,18 +15882,80 @@ impl Trader {
         token_id: &str,
     ) -> Result<(bool, bool)> {
         let market = self.api.get_market(condition_id).await?;
+        Ok(match Self::api_market_result(&market, token_id) {
+            Some(is_winner) => (true, is_winner),
+            None => (false, false),
+        })
+    }
 
-        let winner_count = market.tokens.iter().filter(|t| t.winner).count();
-        // `closed=true` can be observed before winner flags are finalized.
-        // Treat market as settle-ready only when at least one winner flag exists.
-        let is_resolved = market.closed && winner_count > 0;
-        let is_winner = is_resolved
-            && market
-                .tokens
-                .iter()
-                .any(|t| t.token_id == token_id && t.winner);
+    /// Token ids are uint256 values: compare them as numbers so a V2 position id (or any id)
+    /// matches whatever its decimal/hex formatting.
+    fn token_ids_match(a: &str, b: &str) -> bool {
+        let (a, b) = (a.trim(), b.trim());
+        if a == b {
+            return true;
+        }
+        match (
+            a.parse::<alloy::primitives::U256>(),
+            b.parse::<alloy::primitives::U256>(),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
 
-        Ok((is_resolved, is_winner))
+    /// CLOB winner result for `token_id`: Some(won) once the market is closed with a winner
+    /// flag (`closed=true` can be observed before the flags are final) AND the token is one of
+    /// the market's tokens. CLOB /markets lists V2 position ids for V2 conditions, so V2 trades
+    /// match; a token that is not listed is never read as LOST (None: use another source).
+    fn api_market_result(market: &MarketDetails, token_id: &str) -> Option<bool> {
+        let resolved = market.closed && market.tokens.iter().any(|t| t.winner);
+        if !resolved {
+            return None;
+        }
+        market
+            .tokens
+            .iter()
+            .find(|t| Self::token_ids_match(t.token_id.as_str(), token_id))
+            .map(|t| t.winner)
+    }
+
+    /// Whether the bot held this trade's position: a confirmed buy or recorded entry fills.
+    fn pending_trade_was_held(&self, trade: &PendingTrade) -> bool {
+        if trade.buy_order_confirmed {
+            return true;
+        }
+        let entry_units = self.tracking_db.as_ref().and_then(|db| {
+            db.position_entry_basis_for_scope(
+                trade.strategy_id.as_str(),
+                trade.source_timeframe.as_str(),
+                trade.market_timestamp,
+                trade.token_id.as_str(),
+            )
+            .ok()
+            .flatten()
+            .map(|(units, _)| units)
+        });
+        Self::position_was_held(trade.buy_order_confirmed, entry_units)
+    }
+
+    fn position_was_held(buy_order_confirmed: bool, entry_units: Option<f64>) -> bool {
+        buy_order_confirmed || entry_units.is_some_and(|units| units.is_finite() && units > 0.0)
+    }
+
+    /// Redemption state of a resolved trade the bot does not redeem itself.
+    fn unredeemed_settlement_state(
+        token_winner: bool,
+        is_v2_position: bool,
+        balance_zero: bool,
+    ) -> (&'static str, &'static str) {
+        if token_winner && is_v2_position {
+            ("not_required", "v2_winner_polymarket_auto_redeem")
+        } else if token_winner && balance_zero {
+            ("already_redeemed", "winner_balance_zero_after_resolution")
+        } else {
+            ("not_required", "losing_token_no_claim_required")
+        }
     }
 
     fn settlement_book_bid_threshold() -> f64 {
@@ -15959,7 +16042,10 @@ impl Trader {
         if winner_bid < threshold {
             return Ok(None);
         }
-        Ok(Some(winner_token_id == token_id))
+        Ok(Some(Self::token_ids_match(
+            winner_token_id.as_str(),
+            token_id,
+        )))
     }
 
     async fn check_market_result_with_fallback(
@@ -15967,14 +16053,20 @@ impl Trader {
         trade: &PendingTrade,
     ) -> Result<(bool, bool, &'static str)> {
         let market = self.api.get_market(trade.condition_id.as_str()).await?;
-        let winner_count = market.tokens.iter().filter(|t| t.winner).count();
-        let api_resolved = market.closed && winner_count > 0;
-        if api_resolved {
-            let is_winner = market
-                .tokens
-                .iter()
-                .any(|t| t.token_id == trade.token_id && t.winner);
+        if let Some(is_winner) = Self::api_market_result(&market, trade.token_id.as_str()) {
             return Ok((true, is_winner, "api_winner"));
+        }
+        // A resolved market that does not list the trade's token must not book a loss; only
+        // Polymarket's Up/Down result below (outcome label or entry token type) may settle it.
+        let token_listed = market
+            .tokens
+            .iter()
+            .any(|t| Self::token_ids_match(t.token_id.as_str(), trade.token_id.as_str()));
+        if !token_listed && market.closed && market.tokens.iter().any(|t| t.winner) {
+            warn!(
+                "Settlement: token {} is not among the CLOB tokens of resolved condition {}; not reading it as lost",
+                trade.token_id, trade.condition_id
+            );
         }
 
         let now_ts = std::time::SystemTime::now()
@@ -15984,7 +16076,7 @@ impl Trader {
         let market_end_ts = Self::market_end_timestamp(trade);
         let elapsed_after_close = now_ts.saturating_sub(market_end_ts);
 
-        if elapsed_after_close >= Self::settlement_book_inference_delay_sec() {
+        if token_listed && elapsed_after_close >= Self::settlement_book_inference_delay_sec() {
             if let Some(is_winner) = self
                 .infer_token_winner_from_book_bids(&market, trade.token_id.as_str())
                 .await?
@@ -16034,7 +16126,7 @@ impl Trader {
         if let Some(token) = market
             .tokens
             .iter()
-            .find(|token| token.token_id == trade.token_id)
+            .find(|token| Self::token_ids_match(token.token_id.as_str(), trade.token_id.as_str()))
         {
             let outcome = token.outcome.trim();
             if outcome.eq_ignore_ascii_case("up") {
@@ -16276,6 +16368,121 @@ mod tests {
     use crate::detector::TokenType;
     use crate::models::{OrderResponse, PendingTrade};
     use crate::tracking_db::MmWalletInventoryRow;
+
+    // CLOB GET /markets/<condition> for a closed Protocol V2 market (sol-updown-5m-1796106600,
+    // read 1 Dec 2026; description trimmed). Its tokens are the Gamma `positionIds`.
+    const CLOB_V2_CLOSED_MARKET: &str = r#"{"enable_order_book":false,"active":true,"closed":true,"archived":false,"accepting_orders":false,"accepting_order_timestamp":"2026-11-30T06:30:33Z","minimum_order_size":5,"minimum_tick_size":0.001,"condition_id":"0x01aca3eee2447b5187cf2135b060f23c82000000000000000000000000000000","question_id":"","question":"Solana Up or Down - December 1, 1:30AM-1:35AM ET","description":"(trimmed)","market_slug":"sol-updown-5m-1796106600","end_date_iso":"2026-12-01T00:00:00Z","game_start_time":null,"seconds_delay":0,"fpmm":"","maker_base_fee":1000,"taker_base_fee":1000,"notifications_enabled":true,"neg_risk":false,"neg_risk_market_id":"","neg_risk_request_id":"","icon":"","image":"","rewards":{"rates":null,"min_size":50,"max_spread":4.5},"is_50_50_outcome":false,"tokens":[{"token_id":"757341968675731796534372899406888925376047049349533245751449566274884993024","outcome":"Up","price":1,"winner":true},{"token_id":"757341968675731796534372899406888925376047049349533245751449566274884993025","outcome":"Down","price":0,"winner":false}],"tags":["Crypto","Solana","Crypto Prices","Recurring","Up or Down","Hide From New","5M"],"version":"v2"}"#;
+    const V2_UP: &str =
+        "757341968675731796534372899406888925376047049349533245751449566274884993024";
+    const V2_DOWN: &str =
+        "757341968675731796534372899406888925376047049349533245751449566274884993025";
+
+    #[test]
+    fn v2_win_matches_clob_tokens_and_is_never_read_as_lost() {
+        let market: crate::models::MarketDetails =
+            serde_json::from_str(CLOB_V2_CLOSED_MARKET).expect("CLOB V2 market");
+        assert!(crate::api::PolymarketApi::is_v2_position_token_id(V2_UP));
+        assert_eq!(Trader::api_market_result(&market, V2_UP), Some(true));
+        assert_eq!(Trader::api_market_result(&market, V2_DOWN), Some(false));
+        // Same uint256 in another formatting still matches.
+        let up_hex = format!(
+            "{:#x}",
+            V2_UP.parse::<alloy::primitives::U256>().expect("u256")
+        );
+        assert_eq!(
+            Trader::api_market_result(&market, up_hex.as_str()),
+            Some(true)
+        );
+        assert_eq!(
+            Trader::api_market_result(&market, format!(" 000{V2_UP} ").as_str()),
+            Some(true)
+        );
+        // A token the market does not list is not a loss.
+        assert_eq!(Trader::api_market_result(&market, "12345"), None);
+        // Closed without winner flags is not resolved yet.
+        let mut pending_flags = market.clone();
+        for token in &mut pending_flags.tokens {
+            token.winner = false;
+        }
+        assert_eq!(Trader::api_market_result(&pending_flags, V2_UP), None);
+    }
+
+    #[test]
+    fn zero_balance_winner_is_booked_as_paid_not_as_zero() {
+        assert_eq!(
+            Trader::unredeemed_settlement_state(true, false, true),
+            ("already_redeemed", "winner_balance_zero_after_resolution")
+        );
+        assert_eq!(
+            Trader::unredeemed_settlement_state(true, true, true),
+            ("not_required", "v2_winner_polymarket_auto_redeem")
+        );
+        assert_eq!(
+            Trader::unredeemed_settlement_state(true, true, false),
+            ("not_required", "v2_winner_polymarket_auto_redeem")
+        );
+        for v2 in [true, false] {
+            for zero in [true, false] {
+                assert_eq!(
+                    Trader::unredeemed_settlement_state(false, v2, zero),
+                    ("not_required", "losing_token_no_claim_required")
+                );
+            }
+        }
+        // A zero balance settles on the result only for a position the bot held; a buy that
+        // never filled (no confirmation, no recorded entry) is cleared without a result.
+        assert!(Trader::position_was_held(true, None));
+        assert!(Trader::position_was_held(false, Some(12.5)));
+        assert!(!Trader::position_was_held(false, Some(0.0)));
+        assert!(!Trader::position_was_held(false, None));
+    }
+
+    #[test]
+    fn premarket_tp_basis_reads_data_api_v2_position_rows() {
+        let condition = "0x01aca3eee2447b5187cf2135b060f23c82000000000000000000000000000000";
+        // Raw /v2/positions row: held shares in current_size; total_size is not the holding.
+        let v2_row = serde_json::json!({
+            "proxy_wallet": "0x1111111111111111111111111111111111111111",
+            "token_id": V2_UP,
+            "condition_id": condition,
+            "current_size": 12.5,
+            "total_size": 40.0,
+            "avg_price": 0.42,
+            "entry_cost_usdc": 5.25,
+            "redeemable": false
+        });
+        let basis =
+            Trader::extract_premarket_tp_basis_from_positions(&[v2_row.clone()], condition, V2_UP)
+                .expect("v2 basis");
+        assert_eq!(basis.position_size, 12.5);
+        assert!((basis.avg_entry_price - 0.42).abs() < 1e-12);
+
+        // The same row after the API client's v1 aliases (size = current_size, asset, ...).
+        let mut aliased = v2_row.clone();
+        aliased["size"] = serde_json::json!(12.5);
+        aliased["asset"] = serde_json::json!(V2_UP);
+        aliased["conditionId"] = serde_json::json!(condition);
+        aliased["avgPrice"] = serde_json::json!(0.42);
+        let basis = Trader::extract_premarket_tp_basis_from_positions(&[aliased], condition, V2_UP)
+            .expect("aliased basis");
+        assert_eq!(basis.position_size, 12.5);
+
+        // Without avg_price the entry comes from entry_cost_usdc / current_size.
+        let mut cost_only = v2_row;
+        cost_only.as_object_mut().unwrap().remove("avg_price");
+        let basis =
+            Trader::extract_premarket_tp_basis_from_positions(&[cost_only], condition, V2_UP)
+                .expect("cost basis");
+        assert!((basis.avg_entry_price - 0.42).abs() < 1e-12);
+
+        // Another token is not this trade's position.
+        assert!(Trader::extract_premarket_tp_basis_from_positions(
+            &[serde_json::json!({"token_id": V2_DOWN, "condition_id": condition, "current_size": 3.0, "avg_price": 0.5})],
+            condition,
+            V2_UP
+        )
+        .is_none());
+    }
 
     fn redemption_test_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();

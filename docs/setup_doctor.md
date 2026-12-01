@@ -44,7 +44,7 @@ Important:
 - order posting is local through the CLOB V2 SDK with built-in official builder attribution
 - builder fees apply to all trades: 0.1% on both taker and maker fills
 - builder fee rates are server-side Polymarket Builder Profile settings; Setup Doctor does not create or validate local maker/taker fee bps
-- the bot never creates wallets and never sends Protocol V2 approval transactions; missing approvals are finished on polymarket.com
+- the bot never creates wallets; at startup it sends any missing trading approval itself (`EVPOLY_AUTO_APPROVE`, default on): Proxy, Safe and Deposit wallets through the relayer (needs `RELAYER_API_KEY` and `RELAYER_API_KEY_ADDRESS`), an EOA directly with a little POL for gas
 - no Chainlink key is needed and Polymarket RTDS is no longer used
 - relayer credentials are reported, not generated
 - doctor is advisory only and should not be treated as a runtime gate

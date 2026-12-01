@@ -9,7 +9,7 @@ use std::str::FromStr;
 #[derive(Parser, Debug)]
 #[command(name = "wrap_pusd")]
 #[command(
-    about = "Wrap USDC.e to pUSD for the configured proxy, safe or deposit wallet, then set legacy trading approvals"
+    about = "Wrap USDC.e to pUSD for the configured proxy, safe or deposit wallet, then send any missing trading approvals"
 )]
 struct Args {
     #[arg(long)]
@@ -57,12 +57,7 @@ async fn main() -> Result<()> {
         println!("wrap_tx={hash}");
     }
 
-    if config.polymarket.signature_type == Some(3) {
-        // Deposit wallet approvals are check-only: polymarket.com prompts for them.
-        println!("Deposit wallet: approvals are not sent by EVPOLY; finish the approval prompts on polymarket.com.");
-        return Ok(());
-    }
-    println!("Setting pUSD and CTF trading approvals...");
+    println!("Setting any missing trading approvals...");
     api.set_all_trading_approvals().await?;
     println!("approval_success=true");
 

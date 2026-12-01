@@ -6022,11 +6022,12 @@ async fn main() -> Result<()> {
         eprintln!("✅ Authentication successful!");
         eprintln!("   Using private key and API credentials for signing");
         eprintln!("═══════════════════════════════════════════════════════════");
-        // Read-only approval check; warns (wallet_setup_incomplete) and never sends approvals.
+        // Wallet setup: sends missing trading approvals once (EVPOLY_AUTO_APPROVE, default on),
+        // else warns (wallet_setup_incomplete). Never stops the bot.
         let api_for_wallet_setup_check = api.clone();
         tokio::spawn(async move {
             api_for_wallet_setup_check
-                .warn_if_wallet_setup_incomplete()
+                .ensure_wallet_setup_at_startup()
                 .await;
         });
         if startup_cancel_all_enabled {

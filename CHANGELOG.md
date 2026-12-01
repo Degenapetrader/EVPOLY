@@ -1,5 +1,18 @@
 # EVPoly Changelog
 
+## 2.7.0 — 2026-12-01
+
+- Polymarket Protocol V2 order signing (ExchangeV3, EIP-712 domain version "3", V2 position ids, CONDITIONAL-V2 balances, Gamma version filter) for every wallet type: EOA (0), Magic/Proxy (1), Safe (2) and Deposit Wallet (3).
+- Full Deposit Wallet support (`POLY_SIGNATURE_TYPE=3`, `POLY_DEPOSIT_WALLET_ADDRESS`), including the relayer WALLET batch for gasless on-chain actions. Wallets are imported from the user's own private key only; the app and runtime never create a wallet.
+- Approvals are check-only for Protocol V2: the bot reports missing approvals or allowances and asks you to finish the approval prompts on polymarket.com. It never sends V2 approval transactions.
+- Winning V2 positions are collected by Polymarket's AutoRedeemer (`0xa1200000d0002264C9a1698e001292D00E1b00af`); the bot no longer marks them lost or redeemed at 0.
+- Positions read from Polymarket Data API v2.
+- New `--wallet-check` self-check: reads the same config as a normal start, places no orders, sends no transactions and prints one JSON line (wallet type, signer, funder, CLOB auth, collateral, approvals, relayer key). Exit code 0 = ready, 2 = setup incomplete, 1 = error.
+- 1h, 4h and daily Up/Down markets are found under Polymarket's current slugs (`<sym>-updown-1h-<hour start>`, `<sym>-updown-4h-<start>`, `<sym>-updown-1d-<12:00 ET start>`) for BTC, ETH, SOL, XRP, DOGE, BNB and HYPE; the old `<asset>-up-or-down-...` slugs remain a fallback. 4h windows follow the ET clock and daily windows are now DST-correct, so Premarket 1h/4h find their markets again.
+- Settlement fallback for crypto Up/Down markets uses Polymarket's own result (Gamma outcome prices, else the published Chainlink start/final prices; Up when final >= start) instead of Binance/Coinbase candles. Without an answer the bot waits for the CLOB winner; EVSnipe hit-price markets are excluded.
+- Polymarket RTDS is removed (the Endgame oracle guard was its only user and Endgame stays retired). No Chainlink key or relay is needed.
+- Security: compatible dependency updates (rustls, rustls-webpki, webpki roots, url, tokio, rustix, quinn) and renewed cargo-audit exceptions; see `docs/security-release-2.7.0.md`.
+
 ## 2.6.3 — 2026-09-18
 
 - Remove Alpha and EVPOLY hosted onboarding/signing dependencies. Use direct Polymarket discovery and local private-key signing.

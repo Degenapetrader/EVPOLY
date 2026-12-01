@@ -1,19 +1,25 @@
 # Strategy Changelog
 
 This file documents EVPoly strategy architecture, decision flow, and change history.
-When strategy logic/config is changed, add a new dated entry under `## Change Log
-
-### 2026-09-18 — v2.6.3 local operation and strategy retirement
-- Premarket/shared timeframe discovery now queries Polymarket directly for all supported symbols/timeframes (`src/main.rs`); remove Alpha 1/2 discovery and decision clients and automatic onboarding. Existing local ladders and Hit-only EVSnipe are preserved.
-- Endgame/EVCurve are permanently disabled in runtime config, admin status, and entry submission; saved env flags cannot restore them. SessionBand stays disabled. Existing positions retain close/redeem handling.
-- Proxy/Safe wallet operations use user-owned Polymarket relayer API credentials; remove EVPOLY AWS signer fallback. Builder attribution and license remain unchanged.
-`.
+When strategy logic/config is changed, add a new dated entry under `## Change Log`.
 
 Current operator-facing behavior is summarized in `README.md` and `docs/*.md`.
 This file is append-heavy history plus high-level architecture notes.
 Older entries may reference env keys that were removed in later commits.
 
 ## Change Log
+
+### 2026-12-01 — v2.7.0 Up/Down market slugs, ET windows, Polymarket settlement, RTDS removed
+- `premarket_v1` (1h, 4h) and shared timeframe discovery, all symbols (BTC, ETH, SOL, XRP, DOGE, BNB, HYPE): 1h and daily markets are looked up under Polymarket's current `<sym>-updown-1h-<hour start>` and `<sym>-updown-1d-<12:00 ET open>` slugs first, with the legacy `<asset>-up-or-down-...` slugs as fallback and an exact slug match (`src/main.rs` `discover_market_for_timeframe_once_local`, `h1_discovery_candidates`, `d1_discovery_candidates`). Unknown symbols no longer fall back to the BTC market for 1h/1d.
+- `premarket_v1` 4h: 4h windows follow the ET wall clock (00/04/08/12/16/20 ET, e.g. `btc-updown-4h-1796101200` = 05:00Z in winter). The scheduler now fires the 4h intent at minute 56 of the hour before an ET 4h boundary instead of UTC `hour % 4 == 3`, and discovery/prewarm use the ET open (`src/strategy.rs` `h4_period_bounds_for_timestamp`, `src/strategy_decider.rs`, `src/main.rs`). Summer (EDT) behaviour is unchanged; winter (EST) 4h intents were previously one hour early and found no market.
+- Daily (1d) windows: 12:00 ET to 12:00 ET is computed from calendar dates, so DST weekends give 23 h / 25 h windows instead of a fixed 86,400 s (`src/strategy.rs` `d1_period_bounds_for_timestamp`, used by `src/main.rs` and `src/bin/alpha_service.rs`).
+- Settlement fallback for crypto Up/Down positions (all strategies except `evsnipe_v1`): after `EVPOLY_SETTLEMENT_PROXY_INFERENCE_DELAY_SEC` (default 120 s) without CLOB winner flags or a decisive book, the outcome now comes from Polymarket's Gamma event (`outcomePrices` when closed and resolved, else `eventMetadata.finalPrice >= priceToBeat`, tie = Up). Binance/Coinbase candles are no longer used; with no Gamma answer the trade stays unresolved until the CLOB winner appears (`src/api.rs` `fetch_gamma_updown_outcome`, `src/trader.rs` `check_market_result_with_fallback`). EVSnipe hit-price trades (tagged `1d`) are excluded from this fallback.
+- `endgame_sweep_v1` (retired, cannot run): the RTDS Chainlink oracle guard and its six `EVPOLY_ENDGAME_RTDS_*` env keys are removed with `src/endgame_rtds.rs` and the SDK `rtds` feature. No strategy uses RTDS or a Chainlink key.
+
+### 2026-09-18 — v2.6.3 local operation and strategy retirement
+- Premarket/shared timeframe discovery now queries Polymarket directly for all supported symbols/timeframes (`src/main.rs`); remove Alpha 1/2 discovery and decision clients and automatic onboarding. Existing local ladders and Hit-only EVSnipe are preserved.
+- Endgame/EVCurve are permanently disabled in runtime config, admin status, and entry submission; saved env flags cannot restore them. SessionBand stays disabled. Existing positions retain close/redeem handling.
+- Proxy/Safe wallet operations use user-owned Polymarket relayer API credentials; remove EVPOLY AWS signer fallback. Builder attribution and license remain unchanged.
 
 ### 2026-07-07
 - `premarket_v1` / `mm_sport_v1`: raised local GTD BUY expirations to Polymarket's current 185-second minimum (`src/api.rs`, `src/trader.rs`, `src/main.rs`, `src/mm/mod.rs`, `.env.example`, `.env.full.example`). Generic BUY/GTD order placement, Premarket ladder expiry calculation, and MM Sport quote expiry sampling/submission now clamp shorter saved/env values up to 185 seconds. MM Sport quote expiry defaults changed from `65..185` to `185..300` seconds so refreshed desktop profiles emit exchange-valid expirations.

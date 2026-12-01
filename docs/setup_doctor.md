@@ -1,20 +1,19 @@
 # Setup Doctor
 
-EVPOLY Setup Doctor checks the baseline public V2 setup fields a healthy profile should have, confirms alpha self-onboarding posture, and tells the operator exactly what still needs manual input.
+EVPOLY Setup Doctor checks the wallet fields a healthy profile should have in its env file and tells the operator exactly what still needs manual input. It does not contact Polymarket. For a live check of CLOB auth, collateral, approvals and the relayer key, run the runtime self-check `./target/release/polymarket-arbitrage-bot --wallet-check` (see README "Wallet Setup").
 
 ## What it checks
 
 - `POLY_PRIVATE_KEY`
-- `POLY_PROXY_WALLET_ADDRESS` for proxy/safe modes
-- `EVPOLY_ALPHA_KEY` or `EVPOLY_ALPHA_AUTO_ONBOARD=true`
+- `POLY_SIGNATURE_TYPE` (3 = Deposit Wallet, 1 = Proxy, 2 = Safe, 0 = EOA)
+- `POLY_PROXY_WALLET_ADDRESS` for Proxy/Safe modes
+- `POLY_DEPOSIT_WALLET_ADDRESS` for Deposit Wallet mode
 - `RELAYER_API_KEY`
 - `RELAYER_API_KEY_ADDRESS`
 
 ## What it can auto-fix
 
 Setup Doctor creates the target env file from the repo template if it is missing.
-
-Normal alpha access is self-serve at runtime: blank `EVPOLY_ALPHA_KEY` is acceptable when `EVPOLY_ALPHA_AUTO_ONBOARD=true`.
 
 ## What it cannot auto-fix
 
@@ -23,9 +22,11 @@ Setup Doctor does not generate:
 - `RELAYER_API_KEY`
 - `RELAYER_API_KEY_ADDRESS`
 
-Get those from:
+Get those from polymarket.com -> Settings -> API Keys -> Relayer API Keys:
 
 `https://polymarket.com/settings?tab=api-keys`
+
+`RELAYER_API_KEY_ADDRESS` is the signer (owner) address shown with the key. The key enables gasless on-chain actions for Proxy, Safe and Deposit wallets; placing orders does not need it.
 
 Doctor reports them as `needs_you`, but it does not block the bot from running.
 
@@ -43,7 +44,8 @@ Important:
 - order posting is local through the CLOB V2 SDK with built-in official builder attribution
 - builder fees apply to all trades: 0.1% on both taker and maker fills
 - builder fee rates are server-side Polymarket Builder Profile settings; Setup Doctor does not create or validate local maker/taker fee bps
-- per-strategy remote tokens are optional because blank values fall back to `EVPOLY_ALPHA_KEY`
+- the bot never creates wallets and never sends Protocol V2 approval transactions; missing approvals are finished on polymarket.com
+- no Chainlink key is needed and Polymarket RTDS is no longer used
 - relayer credentials are reported, not generated
 - doctor is advisory only and should not be treated as a runtime gate
 

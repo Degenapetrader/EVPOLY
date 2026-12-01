@@ -5933,6 +5933,15 @@ async fn build_equity_report(api: &PolymarketApi, config: &Config) -> Result<Val
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // `--wallet-check`: read-only wallet readiness report (one JSON line on stdout, exit 0/2/1).
+    // Runs before logging, history files or any trading init; places no orders, sends no tx.
+    if wallet_check::requested(std::env::args()) {
+        let (line, code) = wallet_check::run(std::env::args().collect()).await;
+        println!("{}", line);
+        let _ = io::stdout().flush();
+        std::process::exit(code);
+    }
+
     install_fatal_panic_hook();
 
     // Open log file in append mode
@@ -6014,6 +6023,13 @@ async fn main() -> Result<()> {
         eprintln!("✅ Authentication successful!");
         eprintln!("   Using private key and API credentials for signing");
         eprintln!("═══════════════════════════════════════════════════════════");
+        // Read-only approval check; warns (wallet_setup_incomplete) and never sends approvals.
+        let api_for_wallet_setup_check = api.clone();
+        tokio::spawn(async move {
+            api_for_wallet_setup_check
+                .warn_if_wallet_setup_incomplete()
+                .await;
+        });
         if startup_cancel_all_enabled {
             eprintln!("🧹 Clearing orphaned open orders from previous sessions...");
             match api.cancel_all_orders().await {

@@ -1622,7 +1622,8 @@ mod authenticated {
                         "timestamp": "0",
                         "metadata": "0x0000000000000000000000000000000000000000000000000000000000000000",
                         "builder": "0x0000000000000000000000000000000000000000000000000000000000000000",
-                        "signature": "0x8a6edfe94a2169c3d05673521b53b7aee2205288f1363f1c9e24716317eebe6a17ca4bc397b85a5f39be21f32d0d8b38e0fd6de6af091dc0f4ba1f667d1883981c"
+                        // Token ID 0 has bits 40..=103 clear: a V2 position ID, signed for Exchange V3.
+                        "signature": "0x478a46983dfe231ba436abbcf65d1628410782cfd0bf572c6b3e2ed29c5842b54f53105f6602802a454da7f6e8f567ce53fbc1f236bdb70445588f99719168401c"
                     },
                     "orderType": "FOK",
                     "owner": "00000000-0000-0000-0000-000000000000"

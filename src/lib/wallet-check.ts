@@ -72,6 +72,8 @@ export function walletCheckView(summary: WalletCheckSummary): WalletCheckView {
       return { tone: "warning", badge: "Setup incomplete", facts };
     case "unsupported":
       return { tone: "accent", badge: "Check not available", facts };
+    case "skipped":
+      return { tone: "accent", badge: "Not run while bot runs", facts };
     default:
       return { tone: "danger", badge: "Wallet check failed", facts };
   }

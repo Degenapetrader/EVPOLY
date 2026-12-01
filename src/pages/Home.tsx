@@ -16,7 +16,6 @@ import { useAppContext } from "../App";
 import { useHomeOverview } from "../hooks/useHomeOverview";
 import {
   STRATEGIES,
-  VISIBLE_STRATEGIES,
   DEFAULT_CONFIG,
   formatUsd,
   mergeConfig,
@@ -180,15 +179,13 @@ function PerformanceSparkline({ points }: { points: ProfilePerformancePoint[] })
 
 function strategyKeyFromRoute(strategySlug?: string): StrategyKey | null {
   if (!strategySlug) return null;
-  return (
-    VISIBLE_STRATEGIES.find((strategy) => strategy.key === strategySlug)?.key ?? null
-  );
+  return STRATEGIES.find((strategy) => strategy.key === strategySlug)?.key ?? null;
 }
 
 const WEEKEND_POLICY_TOOLTIP_PAUSE =
   "Stops new weekend entries for Premarket.";
 const WEEKEND_POLICY_TOOLTIP_OFF =
-  "Premarket, Endgame, and EVCurve keep trading on weekends.";
+  "Premarket keeps trading on weekends.";
 
 function resumeOfferCopy(offer: PendingLinuxResumeOffer): string {
   if (offer.reason === "linux_update") {
@@ -691,7 +688,7 @@ export function Home() {
       </div>
 
       <div className="strategy-rail__list">
-        {VISIBLE_STRATEGIES.map((strategy) => {
+        {STRATEGIES.map((strategy) => {
           const enabled = config.strategies[strategy.key];
           const value = strategySizeValue(config, strategy.key);
           const selected = strategy.key === selectedStrategy;

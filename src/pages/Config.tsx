@@ -39,11 +39,11 @@ import {
   type Profile,
 } from "../lib/tauri-commands";
 import {
-  APPROVALS_GUIDANCE,
   DEFAULT_SIGNATURE_TYPE,
   RELAYER_API_KEYS_URL,
   RELAYER_GUIDANCE,
   WALLET_TYPE_OPTIONS,
+  approvalsGuidance,
   checkWalletAddressInput,
   isSmartWallet,
   walletAddressLabel,
@@ -665,7 +665,7 @@ export function Config() {
                 {depositWalletMode && credentialsReady
                   ? "Runtime verifies Deposit Wallet collateral balance and allowance before each BUY order."
                   : onboardingReady
-                  ? "This profile is ready to trade. Save changes any time you update the private key, wallet address, or relayer fields. Run Doctor on Home to check approvals."
+                  ? "This profile is ready to trade. Save changes any time you update the private key, wallet address, or relayer fields. The bot sets missing approvals itself when it starts; run Doctor on Home while the bot is stopped to check them."
                   : "Pick your wallet type, then add the private key and wallet address. Save validates the wallet locally. EVPoly cannot create wallets; it imports an existing Polymarket account."}
               </div>
             </div>
@@ -769,7 +769,9 @@ export function Config() {
                     </>
                   ) : null}
 
-                  <div className="metric-detail xl:col-span-2">{APPROVALS_GUIDANCE}</div>
+                  <div className="metric-detail xl:col-span-2">
+                    {approvalsGuidance(config.sig_type)}
+                  </div>
                 </div>
 
                 <div className="mt-6 flex flex-wrap gap-3">
@@ -906,7 +908,7 @@ export function Config() {
                         {Number(importSigType) !== 0 ? (
                           <div className="rounded-[20px] border border-[var(--border)] bg-[rgba(16,22,31,0.72)] px-4 py-3 text-sm leading-6 text-[var(--text-secondary)]">
                             {Number(importSigType) === 3
-                              ? "Use the wallet you already trade with on polymarket.com. Funding and approvals are done there."
+                              ? "Use the wallet you already trade with on polymarket.com. Funding is done there; the bot sets missing approvals itself when it starts."
                               : "The Proxy/Safe wallet address is filled in from the private key during import."}
                           </div>
                         ) : null}

@@ -45,7 +45,7 @@ const WALLET_TYPE_GUIDES: Record<number, WalletTypeGuide> = {
   0: {
     label: "EOA",
     summary:
-      "Trades straight from the private key's own address. Only for addresses Polymarket allows to trade directly; you pay gas yourself.",
+      "Trades straight from the private key's own address. Only for addresses Polymarket allows to trade directly; you pay gas yourself in POL.",
     address: "No separate wallet address is needed.",
     key: "Use the private key of the address that holds your funds.",
   },
@@ -71,10 +71,20 @@ export function walletAddressLabel(sigType: number): string {
 }
 
 export const RELAYER_GUIDANCE =
-  "Relayer API key: create it at polymarket.com -> Settings -> API Keys (Relayer API Keys) and paste the key and its Signer Address. Smart wallets need it for automatic on-chain actions (redeem, merge, wrap). Trading works without it.";
+  "Relayer API key: create it at polymarket.com -> Settings -> API Keys (Relayer API Keys) and paste the key and its Signer Address. Smart wallets need it: the bot uses it to set missing approvals at start (gasless) and for redeem, merge and wrap. Without it the bot trades only where approvals already exist.";
 
-export const APPROVALS_GUIDANCE =
-  "Approvals are done on polymarket.com: finish any approval prompts there before you start the bot. EVPoly only checks them; it never sends approvals.";
+/**
+ * The runtime sends any missing trading approval itself at start (it holds the
+ * key; EVPOLY_AUTO_APPROVE defaults to on and the app has no toggle for it).
+ */
+export function approvalsGuidance(sigType: number): string {
+  const base =
+    "Approvals: the bot sets any missing trading approvals itself when it starts, because it holds the wallet's key.";
+  if (isSmartWallet(sigType)) {
+    return `${base} For this wallet it sends them gasless through the Relayer API key, so add the key above.`;
+  }
+  return `${base} An EOA pays the gas itself, so keep a little POL on this address.`;
+}
 
 export type WalletAddressCheck =
   | { state: "empty"; value: "" }

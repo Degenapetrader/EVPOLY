@@ -16,9 +16,9 @@ EVPoly never creates wallets. Import the private key of an existing Polymarket a
 - **Proxy Wallet** (older email/Google accounts) and **Safe Wallet** (older browser-wallet accounts): the wallet address is filled in from the private key on import.
 - **EOA**: trades from the key's own address.
 
-Existing profiles keep their saved wallet type. Smart wallets (Deposit, Proxy, Safe) need your own Polymarket `RELAYER_API_KEY` and `RELAYER_API_KEY_ADDRESS` (polymarket.com -> Settings -> API Keys) for automatic on-chain actions such as redeem, merge and wrap; trading works without them. Approvals are done on polymarket.com; EVPoly only checks them. CLOB trading credentials are derived locally. Alpha services, EVPOLY AWS onboarding/signing and the Magic/api-web wallet bridge are no longer used.
+Existing profiles keep their saved wallet type. The bot sets any missing trading approvals itself when it starts, because it holds the wallet's key (there is no app setting for this). Smart wallets (Deposit, Proxy, Safe) need your own Polymarket `RELAYER_API_KEY` and `RELAYER_API_KEY_ADDRESS` (polymarket.com -> Settings -> API Keys): the bot sends their approvals gasless through the relayer and also uses it for redeem, merge and wrap; without it the bot trades only where approvals already exist. An EOA sends its approvals as normal transactions and needs a little POL for gas. CLOB trading credentials are derived locally. Alpha services, EVPOLY AWS onboarding/signing and the Magic/api-web wallet bridge are no longer used.
 
-Endgame and EVCurve are retired, including saved profiles; SessionBand remains disabled. Premarket, Hit-only EVSnipe and MM 2.0 remain available. Builder attribution and license are unchanged.
+The retired Endgame, EVCurve, SessionBand and MM Rewards strategies are removed from the app; saved profiles keep them off. Premarket, Hit-only EVSnipe and MM 2.0 remain available. Builder attribution and license are unchanged.
 
 ## Setup Doctor
 
@@ -29,7 +29,7 @@ Setup Doctor:
 - validates the imported private key and derives wallet identity locally,
 - checks the wallet address for the selected wallet type (present, valid, checksum form),
 - reports manual-only items like relayer credentials as `needs_you`,
-- runs the bundled runtime's `--wallet-check` (no orders, no transactions) and shows ready, setup incomplete (for example missing approvals) or error,
+- while the bot is stopped, runs the bundled runtime's `--wallet-check` (no orders, no transactions) and shows ready, setup incomplete (for example missing approvals, which the bot sets at its next start) or error; while the bot runs it shows a short note instead,
 - never blocks the bot from running.
 
 See [docs/setup_doctor.md](./docs/setup_doctor.md) for user guidance and AI-helper notes.

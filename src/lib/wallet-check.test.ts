@@ -74,6 +74,13 @@ describe("wallet check view", () => {
     expect(view.facts).toEqual([]);
   });
 
+  it("shows a check skipped while the bot runs as a note, not a failure", () => {
+    const view = walletCheckView(summary({ state: "skipped", exit_code: null }));
+    expect(view.tone).toBe("accent");
+    expect(view.badge).toBe("Not run while bot runs");
+    expect(view.facts).toEqual([]);
+  });
+
   it("shows errors as failed", () => {
     const view = walletCheckView(summary({ state: "error", exit_code: 1, clob_auth: "failed" }));
     expect(view.tone).toBe("danger");

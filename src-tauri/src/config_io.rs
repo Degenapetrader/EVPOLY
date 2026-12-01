@@ -547,6 +547,38 @@ mod tests {
     }
 
     #[test]
+    fn generate_env_file_never_turns_off_auto_approve() {
+        // The runtime sends missing trading approvals at start (EVPOLY_AUTO_APPROVE,
+        // default true). The app has no toggle for it and must not switch it off.
+        let temp_dir = std::env::temp_dir().join(format!(
+            "evpoly-config-io-auto-approve-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        let env_path =
+            generate_env_file(&sample_profile(), &HashMap::new(), &temp_dir).expect("generate env");
+        let content = std::fs::read_to_string(&env_path).expect("read env");
+
+        let value = content
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .find_map(|line| line.trim().strip_prefix("EVPOLY_AUTO_APPROVE="));
+        assert!(
+            !matches!(
+                value
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("false" | "0" | "no" | "n" | "off")
+            ),
+            "{value:?}"
+        );
+
+        let _ = std::fs::remove_file(env_path);
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
     fn generate_env_file_maps_deposit_wallet_to_funder_keys() {
         let mut profile = sample_profile();
         profile.signature_type = 3;

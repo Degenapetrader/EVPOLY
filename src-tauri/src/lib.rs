@@ -60,7 +60,6 @@ type BotState = Arc<Mutex<BotManager>>;
 type WalletSyncState = Arc<Mutex<WalletSyncManager>>;
 
 const DESKTOP_SYMBOL_ORDER: [&str; 7] = ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"];
-const CORE_STRATEGY_SYMBOLS: [&str; 4] = ["BTC", "ETH", "SOL", "XRP"];
 const DESKTOP_SECRET_KEYS: &[&str] = &[
     "POLY_PRIVATE_KEY",
     "RELAYER_API_KEY",
@@ -222,35 +221,24 @@ struct HomeOverviewCache {
 #[derive(Clone, serde::Deserialize)]
 struct DesktopStrategies {
     premarket: bool,
-    endgame: bool,
-    evcurve: bool,
-    session_band: bool,
     evsnipe: bool,
-    mm_rewards: bool,
     mm_sport: bool,
 }
 
 #[derive(Clone, serde::Deserialize)]
 struct DesktopSizing {
     premarket: f64,
-    endgame: f64,
-    evcurve: f64,
-    session_band: f64,
     evsnipe_per_hit: f64,
 }
 
 #[derive(Clone, serde::Deserialize)]
 struct DesktopCaps {
     premarket: f64,
-    endgame: f64,
-    evcurve: f64,
-    session_band: f64,
     evsnipe: f64,
 }
 
 #[derive(Clone, serde::Deserialize)]
 struct DesktopMmTuning {
-    rewards_min_share_multiple: f64,
     sport_quote_size_multiplier: f64,
     nonsport_quote_size_multiplier: f64,
 }
@@ -281,50 +269,12 @@ struct DesktopPremarketSettings {
 }
 
 #[derive(Clone, serde::Deserialize)]
-struct DesktopEndgameSettings {
-    per_period_cap_usd: f64,
-    tick0_multiplier: f64,
-    tick1_multiplier: f64,
-    tick2_multiplier: f64,
-}
-
-#[derive(Clone, serde::Deserialize)]
-struct DesktopEvcurveSettings {
-    timeframes: Vec<String>,
-    min_buy_price: f64,
-    d1_enabled: bool,
-    d1_cap_usd: f64,
-}
-
-#[derive(Clone, serde::Deserialize)]
-struct DesktopSessionBandSettings {
-    timeframes: Vec<String>,
-    flip_threshold_pct: f64,
-    tau2_enabled: bool,
-    tau1_enabled: bool,
-    tau2_multiplier: f64,
-    tau1_multiplier: f64,
-}
-
-#[derive(Clone, serde::Deserialize)]
 struct DesktopEvsnipeSettings {
     pre_hit_enabled: bool,
     pre_leg_ratio: f64,
     saved_pre_leg_ratio: f64,
     pre_trigger_bps: f64,
-    strike_window_pct: f64,
     max_days_to_expiry: f64,
-}
-
-#[derive(Clone, serde::Deserialize)]
-struct DesktopMmRewardsSettings {
-    market_mode: String,
-    single_market_slugs: String,
-    auto_top_n: f64,
-    auto_refresh_sec: f64,
-    auto_rank_budget_usd: f64,
-    blacklist_keywords: String,
-    reward_min_shares_cap: f64,
 }
 
 #[derive(Clone, serde::Deserialize)]
@@ -373,13 +323,6 @@ struct DesktopMmSportSettings {
     fifo_max_share_ratio: f64,
     active_sport_market_cap: f64,
     active_nonsport_market_cap: f64,
-}
-
-fn normalize_mm_rewards_market_mode(value: &str) -> &'static str {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "hybrid" => "hybrid",
-        _ => "auto",
-    }
 }
 
 fn normalize_mm_sport_quote_size_mode(value: &str) -> &'static str {
@@ -466,28 +409,15 @@ struct DesktopPremarketTimeframeMultipliers {
 }
 
 #[derive(Clone, serde::Deserialize)]
-struct DesktopEvcurveTimeframeMultipliers {
-    m15: f64,
-    h1: f64,
-    h4: f64,
-    d1: f64,
-}
-
-#[derive(Clone, serde::Deserialize)]
 struct DesktopSizePolicy {
     symbol_multipliers: DesktopSymbolMultipliers,
     premarket_timeframe_multipliers: DesktopPremarketTimeframeMultipliers,
-    evcurve_timeframe_multipliers: DesktopEvcurveTimeframeMultipliers,
 }
 
 #[derive(Clone, serde::Deserialize)]
 struct DesktopStrategySettings {
     premarket: DesktopPremarketSettings,
-    endgame: DesktopEndgameSettings,
-    evcurve: DesktopEvcurveSettings,
-    session_band: DesktopSessionBandSettings,
     evsnipe: DesktopEvsnipeSettings,
-    mm_rewards: DesktopMmRewardsSettings,
     mm_sport: DesktopMmSportSettings,
 }
 
@@ -529,10 +459,6 @@ struct DesktopConfig {
     order_signer_primary_token_internal: String,
     #[serde(default)]
     remote_discovery_token: String,
-    #[serde(default)]
-    remote_endgame_alpha_token: String,
-    #[serde(default)]
-    remote_mm_rewards_alpha_token: String,
     #[serde(default)]
     remote_evsnipe_discovery_token: String,
     #[serde(default)]
@@ -711,10 +637,6 @@ fn default_premarket_timeframes() -> Vec<String> {
     )
 }
 
-fn default_endgame_timeframes() -> Vec<String> {
-    vec!["5m".to_string(), "15m".to_string()]
-}
-
 fn normalize_premarket_ladder_mode(value: Option<&str>) -> String {
     match value
         .map(str::trim)
@@ -832,11 +754,7 @@ fn default_desktop_config(eoa_wallet: String, proxy_wallet: String, sig_type: u8
                 "EVPOLY_STRATEGY_PREMARKET_ENABLE",
                 true,
             ),
-            endgame: false,
-            evcurve: false,
-            session_band: false,
             evsnipe: config_io::env_template_default_bool("EVPOLY_STRATEGY_EVSNIPE_ENABLE", true),
-            mm_rewards: false,
             mm_sport: config_io::env_template_default_bool(
                 "EVPOLY_STRATEGY_MM_SPORT_ENABLE",
                 false,
@@ -844,23 +762,13 @@ fn default_desktop_config(eoa_wallet: String, proxy_wallet: String, sig_type: u8
         },
         sizing: DesktopSizing {
             premarket: config_io::env_template_default_f64("EVPOLY_PREMARKET_BASE_SIZE_USD", 10.0),
-            endgame: config_io::env_template_default_f64("EVPOLY_ENDGAME_BASE_SIZE_USD", 50.0),
-            evcurve: config_io::env_template_default_f64("EVPOLY_EVCURVE_BASE_SIZE_USD", 10.0),
-            session_band: config_io::env_template_default_f64(
-                "EVPOLY_SESSIONBAND_BASE_SIZE_USD",
-                10.0,
-            ),
             evsnipe_per_hit: config_io::env_template_default_f64("EVPOLY_EVSNIPE_SIZE_USD", 5.0),
         },
         caps: DesktopCaps {
             premarket: 100000.0,
-            endgame: 100000.0,
-            evcurve: 100000.0,
-            session_band: 100000.0,
             evsnipe: 10000.0,
         },
         mm_tuning: DesktopMmTuning {
-            rewards_min_share_multiple: 1.0,
             sport_quote_size_multiplier: config_io::env_template_default_f64(
                 "EVPOLY_MM_SPORT_QUOTE_SIZE_MULT",
                 1.2,
@@ -908,24 +816,6 @@ fn default_desktop_config(eoa_wallet: String, proxy_wallet: String, sig_type: u8
                     1.25,
                 ),
             },
-            evcurve_timeframe_multipliers: DesktopEvcurveTimeframeMultipliers {
-                m15: config_io::env_template_default_f64(
-                    "EVPOLY_EVCURVE_TIMEFRAME_MULTIPLIER_15M",
-                    0.75,
-                ),
-                h1: config_io::env_template_default_f64(
-                    "EVPOLY_EVCURVE_TIMEFRAME_MULTIPLIER_1H",
-                    1.0,
-                ),
-                h4: config_io::env_template_default_f64(
-                    "EVPOLY_EVCURVE_TIMEFRAME_MULTIPLIER_4H",
-                    1.25,
-                ),
-                d1: config_io::env_template_default_f64(
-                    "EVPOLY_EVCURVE_TIMEFRAME_MULTIPLIER_1D",
-                    1.25,
-                ),
-            },
         },
         strategy_settings: DesktopStrategySettings {
             premarket: DesktopPremarketSettings {
@@ -961,44 +851,6 @@ fn default_desktop_config(eoa_wallet: String, proxy_wallet: String, sig_type: u8
                     ),
                 },
             },
-            endgame: DesktopEndgameSettings {
-                per_period_cap_usd: config_io::env_template_default_f64(
-                    "EVPOLY_ENDGAME_PER_PERIOD_CAP_USD",
-                    10000.0,
-                ),
-                tick0_multiplier: 0.20,
-                tick1_multiplier: 0.40,
-                tick2_multiplier: 0.40,
-            },
-            evcurve: DesktopEvcurveSettings {
-                timeframes: csv_list(
-                    config_io::env_template_default_string("EVPOLY_EVCURVE_TIMEFRAMES"),
-                    &["15m", "1h", "4h", "1d"],
-                ),
-                min_buy_price: config_io::env_template_default_f64(
-                    "EVPOLY_EVCURVE_MIN_BUY_PRICE",
-                    0.60,
-                ),
-                d1_enabled: config_io::env_template_default_bool("EVPOLY_EVCURVE_D1_ENABLE", true),
-                d1_cap_usd: config_io::env_template_default_f64(
-                    "EVPOLY_EVCURVE_D1_STRATEGY_CAP_USD",
-                    10000.0,
-                ),
-            },
-            session_band: DesktopSessionBandSettings {
-                timeframes: csv_list(
-                    config_io::env_template_default_string("EVPOLY_SESSIONBAND_TIMEFRAMES"),
-                    &["5m", "15m", "1h", "4h"],
-                ),
-                flip_threshold_pct: config_io::env_template_default_f64(
-                    "EVPOLY_SESSIONBAND_FLIP_THRESHOLD_PCT",
-                    2.0,
-                ),
-                tau2_enabled: true,
-                tau1_enabled: true,
-                tau2_multiplier: 0.30,
-                tau1_multiplier: 0.70,
-            },
             evsnipe: DesktopEvsnipeSettings {
                 pre_hit_enabled: true,
                 pre_leg_ratio: config_io::env_template_default_f64(
@@ -1013,42 +865,9 @@ fn default_desktop_config(eoa_wallet: String, proxy_wallet: String, sig_type: u8
                     "EVPOLY_EVSNIPE_PRE_TRIGGER_BPS",
                     1.0,
                 ),
-                strike_window_pct: config_io::env_template_default_f64(
-                    "EVPOLY_EVSNIPE_STRIKE_WINDOW_PCT",
-                    0.10,
-                ),
                 max_days_to_expiry: config_io::env_template_default_f64(
                     "EVPOLY_EVSNIPE_MAX_DAYS_TO_EXPIRY",
                     30.0,
-                ),
-            },
-            mm_rewards: DesktopMmRewardsSettings {
-                market_mode: normalize_mm_rewards_market_mode(
-                    config_io::env_template_default_string("EVPOLY_MM_MARKET_MODE")
-                        .as_deref()
-                        .unwrap_or(config_io::DEFAULT_MM_MARKET_MODE),
-                )
-                .to_string(),
-                single_market_slugs: config_io::env_template_default_string(
-                    "EVPOLY_MM_SINGLE_MARKET_SLUGS",
-                )
-                .unwrap_or_default(),
-                auto_top_n: config_io::env_template_default_f64("EVPOLY_MM_AUTO_TOP_N", 80.0),
-                auto_refresh_sec: config_io::env_template_default_f64(
-                    "EVPOLY_MM_AUTO_REFRESH_SEC",
-                    900.0,
-                ),
-                auto_rank_budget_usd: config_io::env_template_default_f64(
-                    "EVPOLY_MM_AUTO_RANK_BUDGET_USD",
-                    2000.0,
-                ),
-                blacklist_keywords: config_io::env_template_default_string(
-                    "EVPOLY_MM_MARKET_BLACKLIST_KEYWORDS",
-                )
-                .unwrap_or_default(),
-                reward_min_shares_cap: config_io::env_template_default_f64(
-                    "EVPOLY_MM_REWARD_MIN_SHARES_CAP",
-                    0.0,
                 ),
             },
             mm_sport: DesktopMmSportSettings {
@@ -1237,8 +1056,6 @@ fn default_desktop_config(eoa_wallet: String, proxy_wallet: String, sig_type: u8
         remote_signer_token: String::new(),
         order_signer_primary_token_internal: String::new(),
         remote_discovery_token: String::new(),
-        remote_endgame_alpha_token: String::new(),
-        remote_mm_rewards_alpha_token: String::new(),
         remote_evsnipe_discovery_token: String::new(),
         admin_api_token: String::new(),
     }
@@ -1629,7 +1446,7 @@ fn audit_setup_doctor(config: &DesktopConfig) -> SetupDoctorAudit {
             &mut audit,
             "relayer_api_key",
             "Relayer API Key",
-            "Smart wallets need your own Relayer API key for automatic on-chain actions (redeem, merge, wrap). Create it at polymarket.com -> Settings -> API Keys (https://polymarket.com/settings?tab=api-keys) and paste it into Settings -> Setup. Trading works without it.",
+            "Smart wallets need your own Relayer API key: the bot uses it to set missing approvals at start (gasless) and for redeem, merge and wrap. Create it at polymarket.com -> Settings -> API Keys (https://polymarket.com/settings?tab=api-keys) and paste it into Settings -> Setup. Without it the bot trades only where approvals already exist.",
             None,
             false,
         );
@@ -1707,7 +1524,7 @@ fn doctor_needs_you_popup(audit: &SetupDoctorAudit) -> SetupDoctorPopup {
     if has_relayer_issue && audit.missing_generated_labels.is_empty() {
         return doctor_popup(
             "Add Relayer Credentials",
-            "Create a Relayer API key at polymarket.com -> Settings -> API Keys (https://polymarket.com/settings?tab=api-keys), then paste the key and its Signer Address into Settings -> Setup. Trading works without it, but automatic on-chain actions (redeem, merge, wrap) for this smart wallet stay off.",
+            "Create a Relayer API key at polymarket.com -> Settings -> API Keys (https://polymarket.com/settings?tab=api-keys), then paste the key and its Signer Address into Settings -> Setup. The bot needs it to set missing approvals for this smart wallet at start and for redeem, merge and wrap; without it the bot trades only where approvals already exist.",
         );
     }
 
@@ -1743,7 +1560,7 @@ fn wallet_check_doctor_item(summary: &wallet_check::WalletCheckSummary) -> Setup
 }
 
 /// Popup for a wallet check that needs the user, or `None` when the check is
-/// ready or could not run on this runtime build.
+/// ready, could not run on this runtime build, or was skipped while the bot runs.
 fn wallet_check_popup(summary: &wallet_check::WalletCheckSummary) -> Option<SetupDoctorPopup> {
     match summary.state.as_str() {
         "error" => Some(doctor_popup("Wallet Check Failed", summary.message.clone())),
@@ -1751,10 +1568,7 @@ fn wallet_check_popup(summary: &wallet_check::WalletCheckSummary) -> Option<Setu
             if !summary.missing_approvals.is_empty()
                 || summary.approvals_complete == Some(false) =>
         {
-            Some(doctor_popup(
-                "Finish Approvals on polymarket.com",
-                summary.message.clone(),
-            ))
+            Some(doctor_popup("Missing Approvals", summary.message.clone()))
         }
         "incomplete" => Some(doctor_popup("Finish Wallet Setup", summary.message.clone())),
         _ => None,
@@ -1770,6 +1584,17 @@ fn doctor_fixed_item_label(key: &str) -> &'static str {
 }
 
 const WALLET_CHECK_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Setup Doctor runs the wallet check only while the bot is stopped: not while a
+/// bot process (any profile) is starting, running or stopping.
+fn bot_process_active(status: &bot_manager::BotStatus) -> bool {
+    matches!(
+        status,
+        bot_manager::BotStatus::Starting
+            | bot_manager::BotStatus::Running
+            | bot_manager::BotStatus::Stopping
+    )
+}
 
 /// Runs `evpoly-bot --wallet-check` for the saved profile with the same env a
 /// normal start gets. The generated env file is removed again right after it is
@@ -1822,15 +1647,6 @@ fn normalize_symbols(symbols: &[String]) -> Vec<String> {
         .iter()
         .filter(|sym| selected.iter().any(|s| s == **sym))
         .map(|s| (*s).to_string())
-        .collect()
-}
-
-fn core_strategy_symbols(symbols: &[String]) -> Vec<String> {
-    let normalized = normalize_symbols(symbols);
-    CORE_STRATEGY_SYMBOLS
-        .iter()
-        .filter(|sym| normalized.iter().any(|selected| selected == **sym))
-        .map(|sym| (*sym).to_string())
         .collect()
 }
 
@@ -1992,18 +1808,8 @@ fn remove_legacy_premarket_ladder_keys(strategy_config: &mut Value) {
     }
 }
 
-fn normalize_endgame_timeframes(strategy_config: &mut Value) {
-    if let Some(strategy) = strategy_config.as_object_mut() {
-        strategy.insert(
-            "EVPOLY_ENDGAME_TIMEFRAMES".to_string(),
-            Value::String(default_endgame_timeframes().join(",")),
-        );
-    }
-}
-
 fn portable_profile_from_profile(profile: &Profile) -> PortableProfile {
-    let mut strategy_config = profile.strategy_config.clone();
-    normalize_endgame_timeframes(&mut strategy_config);
+    let strategy_config = profile.strategy_config.clone();
     PortableProfile {
         name: profile.name.clone(),
         eoa_wallet_address: profile.eoa_wallet_address.clone(),
@@ -2032,7 +1838,6 @@ fn desktop_config_to_profile_payload(
 
     let symbols = normalize_symbols(&config.symbols);
     let symbol_csv = symbols.join(",");
-    let core_symbol_csv = core_strategy_symbols(&symbols).join(",");
     let has_eth = symbols.iter().any(|s| s == "ETH");
     let has_sol = symbols.iter().any(|s| s == "SOL");
     let has_xrp = symbols.iter().any(|s| s == "XRP");
@@ -2042,24 +1847,8 @@ fn desktop_config_to_profile_payload(
         bool_to_json(config.strategies.premarket),
     );
     strategy.insert(
-        "EVPOLY_STRATEGY_ENDGAME_ENABLE".to_string(),
-        bool_to_json(false),
-    );
-    strategy.insert(
-        "EVPOLY_STRATEGY_EVCURVE_ENABLE".to_string(),
-        bool_to_json(false),
-    );
-    strategy.insert(
-        "EVPOLY_STRATEGY_SESSIONBAND_ENABLE".to_string(),
-        bool_to_json(false),
-    );
-    strategy.insert(
         "EVPOLY_STRATEGY_EVSNIPE_ENABLE".to_string(),
         bool_to_json(config.strategies.evsnipe),
-    );
-    strategy.insert(
-        "EVPOLY_STRATEGY_MM_REWARDS_ENABLE".to_string(),
-        bool_to_json(false),
     );
     strategy.insert(
         "EVPOLY_STRATEGY_MM_SPORT_ENABLE".to_string(),
@@ -2078,24 +1867,8 @@ fn desktop_config_to_profile_payload(
     );
     strategy.insert("POLY_ENABLE_XRP_TRADING".to_string(), bool_to_json(has_xrp));
     strategy.insert(
-        "EVPOLY_ENDGAME_SYMBOLS".to_string(),
-        Value::String(symbol_csv.clone()),
-    );
-    strategy.insert(
-        "EVPOLY_EVCURVE_SYMBOLS".to_string(),
-        Value::String(core_symbol_csv.clone()),
-    );
-    strategy.insert(
-        "EVPOLY_SESSIONBAND_SYMBOLS".to_string(),
-        Value::String(core_symbol_csv),
-    );
-    strategy.insert(
         "EVPOLY_EVSNIPE_SYMBOLS".to_string(),
         Value::String(symbol_csv),
-    );
-    strategy.insert(
-        "EVPOLY_MM_REWARD_MIN_TARGET_MULT".to_string(),
-        number_to_json(1.0),
     );
     strategy.insert(
         "EVPOLY_MM_SPORT_QUOTE_SIZE_MULT".to_string(),
@@ -2164,34 +1937,6 @@ fn desktop_config_to_profile_payload(
         number_to_json(config.strategy_settings.premarket.cancel_after_open_sec.h4),
     );
     strategy.insert(
-        "EVPOLY_ENDGAME_TIMEFRAMES".to_string(),
-        Value::String(default_endgame_timeframes().join(",")),
-    );
-    strategy.insert(
-        "EVPOLY_ENDGAME_TICK0_MULTIPLIER".to_string(),
-        number_to_json(0.20),
-    );
-    strategy.insert(
-        "EVPOLY_ENDGAME_TICK1_MULTIPLIER".to_string(),
-        number_to_json(0.40),
-    );
-    strategy.insert(
-        "EVPOLY_ENDGAME_TICK2_MULTIPLIER".to_string(),
-        number_to_json(0.40),
-    );
-    strategy.insert(
-        "EVPOLY_EVCURVE_TIMEFRAMES".to_string(),
-        Value::String(config.strategy_settings.evcurve.timeframes.join(",")),
-    );
-    strategy.insert(
-        "EVPOLY_EVCURVE_MIN_BUY_PRICE".to_string(),
-        number_to_json(config.strategy_settings.evcurve.min_buy_price),
-    );
-    strategy.insert(
-        "EVPOLY_EVCURVE_D1_ENABLE".to_string(),
-        bool_to_json(config.strategy_settings.evcurve.d1_enabled),
-    );
-    strategy.insert(
         "EVPOLY_SYMBOL_SIZE_MULTIPLIER_BTC".to_string(),
         number_to_json(config.size_policy.symbol_multipliers.btc),
     );
@@ -2240,48 +1985,8 @@ fn desktop_config_to_profile_payload(
         number_to_json(config.size_policy.premarket_timeframe_multipliers.d1),
     );
     strategy.insert(
-        "EVPOLY_EVCURVE_TIMEFRAME_MULTIPLIER_15M".to_string(),
-        number_to_json(config.size_policy.evcurve_timeframe_multipliers.m15),
-    );
-    strategy.insert(
-        "EVPOLY_EVCURVE_TIMEFRAME_MULTIPLIER_1H".to_string(),
-        number_to_json(config.size_policy.evcurve_timeframe_multipliers.h1),
-    );
-    strategy.insert(
-        "EVPOLY_EVCURVE_TIMEFRAME_MULTIPLIER_4H".to_string(),
-        number_to_json(config.size_policy.evcurve_timeframe_multipliers.h4),
-    );
-    strategy.insert(
-        "EVPOLY_EVCURVE_TIMEFRAME_MULTIPLIER_1D".to_string(),
-        number_to_json(config.size_policy.evcurve_timeframe_multipliers.d1),
-    );
-    strategy.insert(
-        "EVPOLY_SESSIONBAND_TIMEFRAMES".to_string(),
-        Value::String(config.strategy_settings.session_band.timeframes.join(",")),
-    );
-    strategy.insert(
-        "EVPOLY_SESSIONBAND_FLIP_THRESHOLD_PCT".to_string(),
-        number_to_json(config.strategy_settings.session_band.flip_threshold_pct),
-    );
-    strategy.insert(
-        "EVPOLY_SESSIONBAND_ALLOWED_TAU_SEC".to_string(),
-        Value::String("2,1".to_string()),
-    );
-    strategy.insert(
-        "EVPOLY_SESSIONBAND_TAU2_MULTIPLIER".to_string(),
-        number_to_json(0.30),
-    );
-    strategy.insert(
-        "EVPOLY_SESSIONBAND_TAU1_MULTIPLIER".to_string(),
-        number_to_json(0.70),
-    );
-    strategy.insert(
         "EVPOLY_EVSNIPE_PRE_TRIGGER_BPS".to_string(),
         number_to_json(config.strategy_settings.evsnipe.pre_trigger_bps),
-    );
-    strategy.insert(
-        "EVPOLY_EVSNIPE_STRIKE_WINDOW_PCT".to_string(),
-        number_to_json(config.strategy_settings.evsnipe.strike_window_pct),
     );
     strategy.insert(
         "EVPOLY_EVSNIPE_MAX_DAYS_TO_EXPIRY".to_string(),
@@ -2298,53 +2003,6 @@ fn desktop_config_to_profile_payload(
     strategy.insert(
         "APP_DESKTOP_EVSNIPE_PRE_LEG_RATIO_SAVED".to_string(),
         number_to_json(config.strategy_settings.evsnipe.saved_pre_leg_ratio),
-    );
-    strategy.insert(
-        "EVPOLY_MM_MARKET_MODE".to_string(),
-        Value::String(
-            normalize_mm_rewards_market_mode(
-                config.strategy_settings.mm_rewards.market_mode.as_str(),
-            )
-            .to_string(),
-        ),
-    );
-    strategy.insert(
-        "EVPOLY_MM_SINGLE_MARKET_SLUGS".to_string(),
-        Value::String(
-            config
-                .strategy_settings
-                .mm_rewards
-                .single_market_slugs
-                .trim()
-                .to_string(),
-        ),
-    );
-    strategy.insert(
-        "EVPOLY_MM_AUTO_TOP_N".to_string(),
-        number_to_json(config.strategy_settings.mm_rewards.auto_top_n),
-    );
-    strategy.insert(
-        "EVPOLY_MM_AUTO_REFRESH_SEC".to_string(),
-        number_to_json(config.strategy_settings.mm_rewards.auto_refresh_sec),
-    );
-    strategy.insert(
-        "EVPOLY_MM_AUTO_RANK_BUDGET_USD".to_string(),
-        number_to_json(config.strategy_settings.mm_rewards.auto_rank_budget_usd),
-    );
-    strategy.insert(
-        "EVPOLY_MM_MARKET_BLACKLIST_KEYWORDS".to_string(),
-        Value::String(
-            config
-                .strategy_settings
-                .mm_rewards
-                .blacklist_keywords
-                .trim()
-                .to_string(),
-        ),
-    );
-    strategy.insert(
-        "EVPOLY_MM_REWARD_MIN_SHARES_CAP".to_string(),
-        number_to_json(config.strategy_settings.mm_rewards.reward_min_shares_cap),
     );
     let mm_sport_discovery_route = normalize_mm_sport_discovery_route(
         config.strategy_settings.mm_sport.discovery_route.as_str(),
@@ -2691,18 +2349,6 @@ fn desktop_config_to_profile_payload(
         number_to_json(config.sizing.premarket),
     );
     sizing.insert(
-        "EVPOLY_ENDGAME_BASE_SIZE_USD".to_string(),
-        number_to_json(config.sizing.endgame),
-    );
-    sizing.insert(
-        "EVPOLY_EVCURVE_BASE_SIZE_USD".to_string(),
-        number_to_json(config.sizing.evcurve),
-    );
-    sizing.insert(
-        "EVPOLY_SESSIONBAND_BASE_SIZE_USD".to_string(),
-        number_to_json(config.sizing.session_band),
-    );
-    sizing.insert(
         "EVPOLY_EVSNIPE_SIZE_USD".to_string(),
         number_to_json(config.sizing.evsnipe_per_hit),
     );
@@ -2711,36 +2357,12 @@ fn desktop_config_to_profile_payload(
         number_to_json(config.caps.premarket),
     );
     sizing.insert(
-        "EVPOLY_ARB_STRAT_ENDGAME_MAX_USD".to_string(),
-        number_to_json(config.caps.endgame),
-    );
-    sizing.insert(
-        "EVPOLY_ARB_STRAT_EVCURVE_MAX_USD".to_string(),
-        number_to_json(config.caps.evcurve),
-    );
-    sizing.insert(
-        "EVPOLY_EVCURVE_STRATEGY_CAP_USD".to_string(),
-        number_to_json(config.caps.evcurve),
-    );
-    sizing.insert(
-        "EVPOLY_ARB_STRAT_SESSIONBAND_MAX_USD".to_string(),
-        number_to_json(config.caps.session_band),
-    );
-    sizing.insert(
         "EVPOLY_ARB_STRAT_EVSNIPE_MAX_USD".to_string(),
         number_to_json(config.caps.evsnipe),
     );
     sizing.insert(
         "EVPOLY_EVSNIPE_STRATEGY_CAP_USD".to_string(),
         number_to_json(config.caps.evsnipe),
-    );
-    sizing.insert(
-        "EVPOLY_ENDGAME_PER_PERIOD_CAP_USD".to_string(),
-        number_to_json(config.strategy_settings.endgame.per_period_cap_usd),
-    );
-    sizing.insert(
-        "EVPOLY_EVCURVE_D1_STRATEGY_CAP_USD".to_string(),
-        number_to_json(config.strategy_settings.evcurve.d1_cap_usd),
     );
     sizing.insert(
         "APP_SIMULATION".to_string(),
@@ -2806,18 +2428,6 @@ fn desktop_config_to_profile_payload(
         secrets.insert(
             "EVPOLY_REMOTE_MARKET_DISCOVERY_TOKEN".to_string(),
             config.remote_discovery_token.trim().to_string(),
-        );
-    }
-    if !config.remote_endgame_alpha_token.trim().is_empty() {
-        secrets.insert(
-            "EVPOLY_REMOTE_ENDGAME_ALPHA_TOKEN".to_string(),
-            config.remote_endgame_alpha_token.trim().to_string(),
-        );
-    }
-    if !config.remote_mm_rewards_alpha_token.trim().is_empty() {
-        secrets.insert(
-            "EVPOLY_REMOTE_MM_REWARDS_ALPHA_TOKEN".to_string(),
-            config.remote_mm_rewards_alpha_token.trim().to_string(),
         );
     }
     if !config.remote_evsnipe_discovery_token.trim().is_empty() {
@@ -2930,19 +2540,12 @@ fn profile_to_desktop_config(profile: &Profile, auth: &AppAuth) -> Result<Value,
             symbols.push((*sym).to_string());
         }
     }
-    if let Some(extra) = strategy
-        .get("EVPOLY_ENDGAME_SYMBOLS")
-        .and_then(Value::as_str)
-    {
-        for sym in extra.split(',').map(|s| s.trim().to_ascii_uppercase()) {
-            if DESKTOP_SYMBOL_ORDER.iter().any(|v| *v == sym) && !symbols.iter().any(|s| s == &sym)
-            {
-                symbols.push(sym);
-            }
-        }
-    }
+    // Extra symbols come from EVSnipe's list (always written on save). The retired
+    // Endgame list is read only for profiles saved before EVSnipe had one; it is no
+    // longer updated, so it must not be merged with a newer EVSnipe list.
     if let Some(extra) = strategy
         .get("EVPOLY_EVSNIPE_SYMBOLS")
+        .or_else(|| strategy.get("EVPOLY_ENDGAME_SYMBOLS"))
         .and_then(Value::as_str)
     {
         for sym in extra.split(',').map(|s| s.trim().to_ascii_uppercase()) {
@@ -2970,10 +2573,6 @@ fn profile_to_desktop_config(profile: &Profile, auth: &AppAuth) -> Result<Value,
     } else {
         evsnipe_saved_ratio
     };
-    let sessionband_allowed_tau =
-        csv_from_object(&strategy, "EVPOLY_SESSIONBAND_ALLOWED_TAU_SEC", &["2", "1"]);
-    let sessionband_tau2_enabled = sessionband_allowed_tau.iter().any(|value| value == "2");
-    let sessionband_tau1_enabled = sessionband_allowed_tau.iter().any(|value| value == "1");
     let mm_sport_quote_size_mode =
         string_from_object(&strategy, "EVPOLY_MM_SPORT_QUOTE_SIZE_MODE", "depth_ratio");
     let mm_sport_quote_size_multiplier = f64_from_object(
@@ -3089,33 +2688,18 @@ fn profile_to_desktop_config(profile: &Profile, auth: &AppAuth) -> Result<Value,
         "symbols": symbols,
         "strategies": {
             "premarket": bool_from_object(&strategy, "EVPOLY_STRATEGY_PREMARKET_ENABLE", config_io::env_template_default_bool("EVPOLY_STRATEGY_PREMARKET_ENABLE", true)),
-            "endgame": false,
-            "evcurve": false,
-            "session_band": false,
             "evsnipe": bool_from_object(&strategy, "EVPOLY_STRATEGY_EVSNIPE_ENABLE", config_io::env_template_default_bool("EVPOLY_STRATEGY_EVSNIPE_ENABLE", true)),
-            "mm_rewards": false,
             "mm_sport": bool_from_object(&strategy, "EVPOLY_STRATEGY_MM_SPORT_ENABLE", config_io::env_template_default_bool("EVPOLY_STRATEGY_MM_SPORT_ENABLE", false))
         },
         "sizing": {
             "premarket": f64_from_object(&sizing, "EVPOLY_PREMARKET_BASE_SIZE_USD", 10.0),
-            "endgame": f64_from_object(
-                &sizing,
-                "EVPOLY_ENDGAME_BASE_SIZE_USD",
-                config_io::env_template_default_f64("EVPOLY_ENDGAME_BASE_SIZE_USD", 50.0),
-            ),
-            "evcurve": f64_from_object(&sizing, "EVPOLY_EVCURVE_BASE_SIZE_USD", 10.0),
-            "session_band": f64_from_object(&sizing, "EVPOLY_SESSIONBAND_BASE_SIZE_USD", 10.0),
             "evsnipe_per_hit": f64_from_object(&sizing, "EVPOLY_EVSNIPE_SIZE_USD", 5.0)
         },
         "caps": {
             "premarket": f64_from_object(&sizing, "EVPOLY_ARB_STRAT_PREMARKET_MAX_USD", 100000.0),
-            "endgame": f64_from_object(&sizing, "EVPOLY_ARB_STRAT_ENDGAME_MAX_USD", 100000.0),
-            "evcurve": f64_from_object(&sizing, "EVPOLY_ARB_STRAT_EVCURVE_MAX_USD", 100000.0),
-            "session_band": f64_from_object(&sizing, "EVPOLY_ARB_STRAT_SESSIONBAND_MAX_USD", 100000.0),
             "evsnipe": f64_from_object(&sizing, "EVPOLY_ARB_STRAT_EVSNIPE_MAX_USD", 10000.0)
         },
         "mm_tuning": {
-            "rewards_min_share_multiple": 1.0,
             "sport_quote_size_multiplier": mm_sport_quote_size_multiplier,
             "nonsport_quote_size_multiplier": f64_from_object(&strategy, "EVPOLY_MM_SPORT_NONSPORT_QUOTE_SIZE_MULT", mm_sport_quote_size_multiplier)
         },
@@ -3135,12 +2719,6 @@ fn profile_to_desktop_config(profile: &Profile, auth: &AppAuth) -> Result<Value,
                 "h1": f64_from_object(&strategy, "EVPOLY_PREMARKET_TIMEFRAME_MULTIPLIER_1H", config_io::env_template_default_f64("EVPOLY_PREMARKET_TIMEFRAME_MULTIPLIER_1H", 1.25)),
                 "h4": f64_from_object(&strategy, "EVPOLY_PREMARKET_TIMEFRAME_MULTIPLIER_4H", config_io::env_template_default_f64("EVPOLY_PREMARKET_TIMEFRAME_MULTIPLIER_4H", 1.25)),
                 "d1": f64_from_object(&strategy, "EVPOLY_PREMARKET_TIMEFRAME_MULTIPLIER_1D", config_io::env_template_default_f64("EVPOLY_PREMARKET_TIMEFRAME_MULTIPLIER_1D", 1.25))
-            },
-            "evcurve_timeframe_multipliers": {
-                "m15": f64_from_object(&strategy, "EVPOLY_EVCURVE_TIMEFRAME_MULTIPLIER_15M", config_io::env_template_default_f64("EVPOLY_EVCURVE_TIMEFRAME_MULTIPLIER_15M", 0.75)),
-                "h1": f64_from_object(&strategy, "EVPOLY_EVCURVE_TIMEFRAME_MULTIPLIER_1H", config_io::env_template_default_f64("EVPOLY_EVCURVE_TIMEFRAME_MULTIPLIER_1H", 1.0)),
-                "h4": f64_from_object(&strategy, "EVPOLY_EVCURVE_TIMEFRAME_MULTIPLIER_4H", config_io::env_template_default_f64("EVPOLY_EVCURVE_TIMEFRAME_MULTIPLIER_4H", 1.25)),
-                "d1": f64_from_object(&strategy, "EVPOLY_EVCURVE_TIMEFRAME_MULTIPLIER_1D", config_io::env_template_default_f64("EVPOLY_EVCURVE_TIMEFRAME_MULTIPLIER_1D", 1.25))
             }
         },
         "strategy_settings": {
@@ -3159,45 +2737,12 @@ fn profile_to_desktop_config(profile: &Profile, auth: &AppAuth) -> Result<Value,
                     "h4": f64_from_object(&strategy, "EVPOLY_PREMARKET_CANCEL_AFTER_OPEN_4H_SEC", config_io::env_template_default_f64("EVPOLY_PREMARKET_CANCEL_AFTER_OPEN_4H_SEC", 180.0))
                 }
             },
-            "endgame": {
-                "timeframes": default_endgame_timeframes(),
-                "per_period_cap_usd": f64_from_object(&sizing, "EVPOLY_ENDGAME_PER_PERIOD_CAP_USD", config_io::env_template_default_f64("EVPOLY_ENDGAME_PER_PERIOD_CAP_USD", 10000.0)),
-                "tick0_multiplier": 0.20,
-                "tick1_multiplier": 0.40,
-                "tick2_multiplier": 0.40
-            },
-            "evcurve": {
-                "timeframes": csv_from_object(&strategy, "EVPOLY_EVCURVE_TIMEFRAMES", &["15m", "1h", "4h", "1d"]),
-                "min_buy_price": f64_from_object(&strategy, "EVPOLY_EVCURVE_MIN_BUY_PRICE", config_io::env_template_default_f64("EVPOLY_EVCURVE_MIN_BUY_PRICE", 0.60)),
-                "d1_enabled": bool_from_object(&strategy, "EVPOLY_EVCURVE_D1_ENABLE", config_io::env_template_default_bool("EVPOLY_EVCURVE_D1_ENABLE", true)),
-                "d1_cap_usd": f64_from_object(&sizing, "EVPOLY_EVCURVE_D1_STRATEGY_CAP_USD", config_io::env_template_default_f64("EVPOLY_EVCURVE_D1_STRATEGY_CAP_USD", 10000.0))
-            },
-            "session_band": {
-                "timeframes": csv_from_object(&strategy, "EVPOLY_SESSIONBAND_TIMEFRAMES", &["5m", "15m", "1h", "4h"]),
-                "flip_threshold_pct": f64_from_object(&strategy, "EVPOLY_SESSIONBAND_FLIP_THRESHOLD_PCT", config_io::env_template_default_f64("EVPOLY_SESSIONBAND_FLIP_THRESHOLD_PCT", 2.0)),
-                "tau2_enabled": sessionband_tau2_enabled,
-                "tau1_enabled": sessionband_tau1_enabled,
-                "tau2_multiplier": f64_from_object(&strategy, "EVPOLY_SESSIONBAND_TAU2_MULTIPLIER", config_io::env_template_default_f64("EVPOLY_SESSIONBAND_TAU2_MULTIPLIER", 0.30)),
-                "tau1_multiplier": f64_from_object(&strategy, "EVPOLY_SESSIONBAND_TAU1_MULTIPLIER", config_io::env_template_default_f64("EVPOLY_SESSIONBAND_TAU1_MULTIPLIER", 0.70))
-            },
             "evsnipe": {
                 "pre_hit_enabled": evsnipe_ratio > 0.0,
                 "pre_leg_ratio": evsnipe_display_ratio,
                 "saved_pre_leg_ratio": evsnipe_saved_ratio,
                 "pre_trigger_bps": f64_from_object(&strategy, "EVPOLY_EVSNIPE_PRE_TRIGGER_BPS", config_io::env_template_default_f64("EVPOLY_EVSNIPE_PRE_TRIGGER_BPS", 1.0)),
-                "strike_window_pct": f64_from_object(&strategy, "EVPOLY_EVSNIPE_STRIKE_WINDOW_PCT", config_io::env_template_default_f64("EVPOLY_EVSNIPE_STRIKE_WINDOW_PCT", 0.10)),
                 "max_days_to_expiry": f64_from_object(&strategy, "EVPOLY_EVSNIPE_MAX_DAYS_TO_EXPIRY", config_io::env_template_default_f64("EVPOLY_EVSNIPE_MAX_DAYS_TO_EXPIRY", 30.0))
-            },
-            "mm_rewards": {
-                "market_mode": normalize_mm_rewards_market_mode(
-                    string_from_object(&strategy, "EVPOLY_MM_MARKET_MODE", config_io::DEFAULT_MM_MARKET_MODE).as_str()
-                ),
-                "single_market_slugs": string_from_object(&strategy, "EVPOLY_MM_SINGLE_MARKET_SLUGS", ""),
-                "auto_top_n": f64_from_object(&strategy, "EVPOLY_MM_AUTO_TOP_N", config_io::env_template_default_f64("EVPOLY_MM_AUTO_TOP_N", 80.0)),
-                "auto_refresh_sec": f64_from_object(&strategy, "EVPOLY_MM_AUTO_REFRESH_SEC", config_io::env_template_default_f64("EVPOLY_MM_AUTO_REFRESH_SEC", 900.0)),
-                "auto_rank_budget_usd": f64_from_object(&strategy, "EVPOLY_MM_AUTO_RANK_BUDGET_USD", config_io::env_template_default_f64("EVPOLY_MM_AUTO_RANK_BUDGET_USD", 2000.0)),
-                "blacklist_keywords": string_from_object(&strategy, "EVPOLY_MM_MARKET_BLACKLIST_KEYWORDS", ""),
-                "reward_min_shares_cap": f64_from_object(&strategy, "EVPOLY_MM_REWARD_MIN_SHARES_CAP", config_io::env_template_default_f64("EVPOLY_MM_REWARD_MIN_SHARES_CAP", 0.0))
             },
             "mm_sport": {
                 "discovery_route": mm_sport_discovery_route,
@@ -3270,8 +2815,6 @@ fn profile_to_desktop_config(profile: &Profile, auth: &AppAuth) -> Result<Value,
         "remote_signer_token": legacy_remote_signer_token,
         "order_signer_primary_token_internal": order_signer_primary_token_internal,
         "remote_discovery_token": secrets.get("EVPOLY_REMOTE_MARKET_DISCOVERY_TOKEN").cloned().unwrap_or_default(),
-        "remote_endgame_alpha_token": secrets.get("EVPOLY_REMOTE_ENDGAME_ALPHA_TOKEN").cloned().unwrap_or_default(),
-        "remote_mm_rewards_alpha_token": secrets.get("EVPOLY_REMOTE_MM_REWARDS_ALPHA_TOKEN").cloned().unwrap_or_default(),
         "remote_evsnipe_discovery_token": secrets.get("EVPOLY_REMOTE_EVSNIPE_DISCOVERY_TOKEN").cloned().unwrap_or_default(),
         "admin_api_token": ensure_admin_api_token(
             secrets
@@ -3511,11 +3054,7 @@ fn count_enabled_strategies(profile: &Profile) -> usize {
         .unwrap_or_else(Map::new);
     [
         ("EVPOLY_STRATEGY_PREMARKET_ENABLE", true),
-        ("EVPOLY_STRATEGY_ENDGAME_ENABLE", false),
-        ("EVPOLY_STRATEGY_EVCURVE_ENABLE", true),
-        ("EVPOLY_STRATEGY_SESSIONBAND_ENABLE", false),
         ("EVPOLY_STRATEGY_EVSNIPE_ENABLE", true),
-        ("EVPOLY_STRATEGY_MM_REWARDS_ENABLE", false),
         ("EVPOLY_STRATEGY_MM_SPORT_ENABLE", false),
     ]
     .into_iter()
@@ -5477,7 +5016,17 @@ async fn run_setup_doctor(
         bot_restarted = true;
     }
 
-    let wallet_check = run_profile_wallet_check(&app, &auth, &data_dir.0, &profile).await;
+    // Checked after a possible restart above: a running bot already set (or tried
+    // to set) the missing approvals at its start, so only a short note is shown.
+    let bot_active = {
+        let manager = bot.lock().map_err(|e| e.to_string())?;
+        bot_process_active(&manager.get_status())
+    };
+    let wallet_check = if bot_active {
+        wallet_check::wallet_check_skipped_while_bot_runs()
+    } else {
+        run_profile_wallet_check(&app, &auth, &data_dir.0, &profile).await
+    };
     items.push(wallet_check_doctor_item(&wallet_check));
 
     append_desktop_debug_line(
@@ -5571,8 +5120,7 @@ fn import_config(
             imported.version
         ));
     }
-    let mut strategy_config = imported.profile.strategy_config.clone();
-    normalize_endgame_timeframes(&mut strategy_config);
+    let strategy_config = imported.profile.strategy_config.clone();
     let pm = profiles.lock().map_err(|e| e.to_string())?;
     let mut created = pm
         .create_profile(
@@ -6896,10 +6444,10 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        active_profile_bot_state, activity_trade_price, audit_setup_doctor, default_desktop_config,
-        desktop_config_to_profile_payload, gamma_market_metadata_batch_url, merge_config_object,
-        merge_desktop_secrets, normalize_desktop_wallet_addresses, normalize_evm_address,
-        polymarket_funders_from_private_key, profile_to_desktop_config,
+        active_profile_bot_state, activity_trade_price, audit_setup_doctor, bot_process_active,
+        default_desktop_config, desktop_config_to_profile_payload, gamma_market_metadata_batch_url,
+        merge_config_object, merge_desktop_secrets, normalize_desktop_wallet_addresses,
+        normalize_evm_address, polymarket_funders_from_private_key, profile_to_desktop_config,
         remove_legacy_premarket_ladder_keys, simulation_mode_from_profile,
         wallet_check_doctor_item, wallet_check_popup, DesktopConfig,
         PREMARKET_AGGRESSIVE_BIAS_PCT_ENV_KEY, PREMARKET_LADDER_MODE_ENV_KEY_5M,
@@ -7191,10 +6739,16 @@ mod tests {
             timed_out: false,
         });
         assert_eq!(wallet_check_doctor_item(&incomplete).status, "missing_user");
-        assert_eq!(
-            wallet_check_popup(&incomplete).map(|popup| popup.title),
-            Some("Finish Approvals on polymarket.com".to_string())
-        );
+        let popup = wallet_check_popup(&incomplete).expect("missing approvals popup");
+        assert_eq!(popup.title, "Missing Approvals");
+        assert!(popup
+            .body
+            .contains("The bot sets them itself at its next start"));
+        assert!(!popup.body.contains("never sends"));
+
+        let skipped = crate::wallet_check::wallet_check_skipped_while_bot_runs();
+        assert_eq!(wallet_check_doctor_item(&skipped).status, "skipped");
+        assert!(wallet_check_popup(&skipped).is_none());
 
         let old_sidecar = parse_wallet_check_run(&WalletCheckRun {
             exit_code: Some(2),
@@ -7214,6 +6768,19 @@ mod tests {
             wallet_check_popup(&failed).map(|popup| popup.title),
             Some("Wallet Check Failed".to_string())
         );
+    }
+
+    #[test]
+    fn doctor_wallet_check_runs_only_while_the_bot_is_stopped() {
+        use crate::bot_manager::BotStatus;
+
+        assert!(!bot_process_active(&BotStatus::Stopped));
+        assert!(!bot_process_active(&BotStatus::Error(
+            "Bot process terminated".to_string()
+        )));
+        assert!(bot_process_active(&BotStatus::Starting));
+        assert!(bot_process_active(&BotStatus::Running));
+        assert!(bot_process_active(&BotStatus::Stopping));
     }
 
     #[test]
@@ -7350,57 +6917,116 @@ mod tests {
         );
     }
 
+    fn profile_with_strategy(strategy_config: serde_json::Value) -> Profile {
+        Profile {
+            strategy_config,
+            ..profile_with_simulation(None)
+        }
+    }
+
+    fn is_retired_strategy_key(key: &str) -> bool {
+        [
+            "ENDGAME",
+            "EVCURVE",
+            "SESSIONBAND",
+            "MM_REWARD",
+            "STRIKE_WINDOW",
+        ]
+        .iter()
+        .any(|marker| key.contains(marker))
+            || matches!(
+                key,
+                "EVPOLY_MM_MARKET_MODE"
+                    | "EVPOLY_MM_SINGLE_MARKET_SLUGS"
+                    | "EVPOLY_MM_AUTO_TOP_N"
+                    | "EVPOLY_MM_AUTO_REFRESH_SEC"
+                    | "EVPOLY_MM_AUTO_RANK_BUDGET_USD"
+                    | "EVPOLY_MM_MARKET_BLACKLIST_KEYWORDS"
+            )
+    }
+
     #[test]
-    fn desktop_profile_payload_forces_hidden_public_controls_to_defaults() {
-        let mut config = default_desktop_config(
+    fn desktop_profile_payload_writes_no_retired_strategy_keys() {
+        let config = default_desktop_config(
             "0x1111111111111111111111111111111111111111".to_string(),
             "0x2222222222222222222222222222222222222222".to_string(),
             1,
         );
-        config.strategies.mm_rewards = true;
-        config.mm_tuning.rewards_min_share_multiple = 9.0;
-        config.strategy_settings.endgame.tick0_multiplier = 9.0;
-        config.strategy_settings.endgame.tick1_multiplier = 9.0;
-        config.strategy_settings.endgame.tick2_multiplier = 9.0;
-        config.strategy_settings.session_band.tau2_enabled = false;
-        config.strategy_settings.session_band.tau1_enabled = false;
-        config.strategy_settings.session_band.tau2_multiplier = 9.0;
-        config.strategy_settings.session_band.tau1_multiplier = 9.0;
 
-        let (strategy, _, _, _, _, _, _) = desktop_config_to_profile_payload(&config);
+        let (strategy, sizing, secrets, _, _, _, _) = desktop_config_to_profile_payload(&config);
         let strategy = strategy.as_object().expect("strategy object");
+        let sizing = sizing.as_object().expect("sizing object");
 
+        for key in strategy.keys().chain(sizing.keys()).chain(secrets.keys()) {
+            assert!(!is_retired_strategy_key(key), "{key}");
+        }
+        for key in [
+            "EVPOLY_STRATEGY_PREMARKET_ENABLE",
+            "EVPOLY_STRATEGY_EVSNIPE_ENABLE",
+            "EVPOLY_STRATEGY_MM_SPORT_ENABLE",
+            "EVPOLY_EVSNIPE_SYMBOLS",
+            "EVPOLY_EVSNIPE_MAX_DAYS_TO_EXPIRY",
+        ] {
+            assert!(strategy.contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn saved_desktop_config_has_only_live_strategies() {
+        let auth = AppAuth::new(std::env::temp_dir().join("evpoly-test-auth-retired"));
+        let profile = profile_with_strategy(serde_json::json!({
+            "EVPOLY_STRATEGY_ENDGAME_ENABLE": true,
+            "EVPOLY_STRATEGY_EVCURVE_ENABLE": true,
+            "EVPOLY_STRATEGY_SESSIONBAND_ENABLE": true,
+            "EVPOLY_STRATEGY_MM_REWARDS_ENABLE": true,
+            "EVPOLY_EVSNIPE_STRIKE_WINDOW_PCT": 0.05
+        }));
+
+        let value = profile_to_desktop_config(&profile, &auth).expect("desktop config");
+
+        let strategies = value["strategies"].as_object().expect("strategies");
+        let mut keys = strategies.keys().cloned().collect::<Vec<_>>();
+        keys.sort();
+        assert_eq!(keys, vec!["evsnipe", "mm_sport", "premarket"]);
+        let settings = value["strategy_settings"].as_object().expect("settings");
+        let mut keys = settings.keys().cloned().collect::<Vec<_>>();
+        keys.sort();
+        assert_eq!(keys, vec!["evsnipe", "mm_sport", "premarket"]);
+        assert!(value["strategy_settings"]["evsnipe"]
+            .get("strike_window_pct")
+            .is_none());
+        assert!(value["size_policy"]
+            .get("evcurve_timeframe_multipliers")
+            .is_none());
+        assert!(value["mm_tuning"]
+            .get("rewards_min_share_multiple")
+            .is_none());
+        serde_json::from_value::<DesktopConfig>(value).expect("saved config round-trips");
+    }
+
+    #[test]
+    fn saved_symbols_follow_evsnipe_list_not_the_stale_endgame_list() {
+        let auth = AppAuth::new(std::env::temp_dir().join("evpoly-test-auth-retired"));
+        // An old profile still holds the retired Endgame list (DOGE, BNB, HYPE) while
+        // the user has since removed HYPE from EVSnipe.
+        let profile = profile_with_strategy(serde_json::json!({
+            "EVPOLY_ENDGAME_SYMBOLS": "BTC,ETH,SOL,XRP,DOGE,BNB,HYPE",
+            "EVPOLY_EVSNIPE_SYMBOLS": "BTC,ETH,SOL,XRP,DOGE,BNB"
+        }));
+        let value = profile_to_desktop_config(&profile, &auth).expect("desktop config");
         assert_eq!(
-            strategy.get("EVPOLY_STRATEGY_MM_REWARDS_ENABLE"),
-            Some(&serde_json::json!(false))
+            value["symbols"],
+            serde_json::json!(["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB"])
         );
-        assert_eq!(
-            strategy.get("EVPOLY_MM_REWARD_MIN_TARGET_MULT"),
-            Some(&serde_json::json!(1.0))
+
+        // A profile saved before EVSnipe had its own list still restores the old one.
+        let profile = profile_with_strategy(
+            serde_json::json!({ "EVPOLY_ENDGAME_SYMBOLS": "BTC,ETH,SOL,XRP,DOGE" }),
         );
+        let value = profile_to_desktop_config(&profile, &auth).expect("desktop config");
         assert_eq!(
-            strategy.get("EVPOLY_ENDGAME_TICK0_MULTIPLIER"),
-            Some(&serde_json::json!(0.20))
-        );
-        assert_eq!(
-            strategy.get("EVPOLY_ENDGAME_TICK1_MULTIPLIER"),
-            Some(&serde_json::json!(0.40))
-        );
-        assert_eq!(
-            strategy.get("EVPOLY_ENDGAME_TICK2_MULTIPLIER"),
-            Some(&serde_json::json!(0.40))
-        );
-        assert_eq!(
-            strategy.get("EVPOLY_SESSIONBAND_ALLOWED_TAU_SEC"),
-            Some(&serde_json::json!("2,1"))
-        );
-        assert_eq!(
-            strategy.get("EVPOLY_SESSIONBAND_TAU2_MULTIPLIER"),
-            Some(&serde_json::json!(0.30))
-        );
-        assert_eq!(
-            strategy.get("EVPOLY_SESSIONBAND_TAU1_MULTIPLIER"),
-            Some(&serde_json::json!(0.70))
+            value["symbols"],
+            serde_json::json!(["BTC", "ETH", "SOL", "XRP", "DOGE"])
         );
     }
 

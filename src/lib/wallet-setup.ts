@@ -71,10 +71,18 @@ export function walletAddressLabel(sigType: number): string {
 }
 
 export const RELAYER_GUIDANCE =
-  "Relayer API key: create it at polymarket.com -> Settings -> API Keys (Relayer API Keys) and paste the key and its Signer Address. Smart wallets need it for automatic on-chain actions (redeem, merge, wrap). Trading works without it.";
+  "Relayer API key: create it at polymarket.com -> Settings -> API Keys (Relayer API Keys) and paste the key and its Signer Address. Smart wallets need it so the bot can set missing approvals and run automatic on-chain actions (redeem, merge, wrap). Placing orders does not need it.";
 
-export const APPROVALS_GUIDANCE =
-  "Approvals are done on polymarket.com: finish any approval prompts there before you start the bot. EVPoly only checks them; it never sends approvals.";
+/**
+ * The runtime sends any missing trading approval itself when it starts
+ * (EVPOLY_AUTO_APPROVE, default on): smart wallets through the gasless relayer,
+ * an EOA as normal transactions paid in POL.
+ */
+export function approvalsGuidance(sigType: number): string {
+  return isSmartWallet(sigType)
+    ? "Approvals: the bot sets any missing trading approvals itself when it starts. Smart wallets (Deposit, Proxy, Safe) need the Relayer API key for this."
+    : "Approvals: the bot sets any missing trading approvals itself when it starts. An EOA sends them from its own address and needs a little POL for gas.";
+}
 
 export type WalletAddressCheck =
   | { state: "empty"; value: "" }

@@ -3,7 +3,9 @@ import { DEFAULT_CONFIG, mergeConfig } from "./desktop-config";
 import type { BotConfig } from "./tauri-commands";
 import {
   DEFAULT_SIGNATURE_TYPE,
+  RELAYER_GUIDANCE,
   WALLET_TYPE_OPTIONS,
+  approvalsGuidance,
   checkWalletAddressInput,
   isSmartWallet,
   walletAddressLabel,
@@ -41,6 +43,23 @@ describe("wallet types", () => {
     expect(guide.address).toContain("polymarket.com");
     expect(guide.key).toContain("reveal.magic.link/polymarket");
     expect(walletTypeGuide(99).label).toBe("EOA");
+  });
+
+  it("says the bot sets missing approvals: relayer key for smart wallets, POL for an EOA", () => {
+    for (const sigType of [1, 2, 3]) {
+      const copy = approvalsGuidance(sigType);
+      expect(copy).toContain("the bot sets any missing trading approvals itself");
+      expect(copy).toContain("Relayer API key");
+      expect(copy).not.toContain("POL");
+    }
+    const eoa = approvalsGuidance(0);
+    expect(eoa).toContain("the bot sets any missing trading approvals itself");
+    expect(eoa).toContain("a little POL for gas");
+    expect(eoa).not.toContain("Relayer");
+    for (const copy of [approvalsGuidance(0), approvalsGuidance(3), RELAYER_GUIDANCE]) {
+      expect(copy).not.toMatch(/never sends|only checks/i);
+    }
+    expect(RELAYER_GUIDANCE).toContain("set missing approvals");
   });
 });
 

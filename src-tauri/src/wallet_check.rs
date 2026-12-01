@@ -29,7 +29,8 @@ pub struct WalletCheckRun {
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct WalletCheckSummary {
-    /// `ready`, `incomplete`, `error` or `unsupported`.
+    /// `ready`, `incomplete`, `error`, `unsupported`, or `skipped` (not run because the
+    /// bot is running).
     pub state: String,
     pub message: String,
     pub exit_code: Option<i32>,
@@ -55,9 +56,20 @@ impl WalletCheckSummary {
         match self.state.as_str() {
             "ready" => "ok",
             "incomplete" => "missing_user",
-            "unsupported" => "skipped",
+            "unsupported" | "skipped" => "skipped",
             _ => "failed",
         }
+    }
+}
+
+/// Summary for a wallet check that Setup Doctor did not run because the bot is
+/// running: the check is only started while no bot runs, so the app never has a
+/// second runtime next to a live one.
+pub fn wallet_check_skipped_bot_running() -> WalletCheckSummary {
+    WalletCheckSummary {
+        state: "skipped".to_string(),
+        message: "Wallet check skipped while the bot is running. Stop the bot and run Doctor again to check the wallet.".to_string(),
+        ..Default::default()
     }
 }
 
@@ -178,31 +190,48 @@ fn smart_wallet(wallet_type: Option<&str>) -> bool {
     )
 }
 
+/// The bot sends missing trading approvals itself when it starts (runtime
+/// EVPOLY_AUTO_APPROVE, default on): smart wallets through the gasless relayer,
+/// an EOA as normal transactions paid in POL.
+fn approvals_hint(wallet_type: Option<&str>) -> &'static str {
+    match wallet_type
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("deposit") | Some("proxy") | Some("safe") => {
+            "The bot sets them itself when it starts; smart wallets need the Relayer API key for this."
+        }
+        Some("eoa") => {
+            "The bot sets them itself when it starts; an EOA needs a little POL for gas."
+        }
+        _ => "The bot sets them itself when it starts: smart wallets (Deposit, Proxy, Safe) need the Relayer API key for this, an EOA needs a little POL for gas.",
+    }
+}
+
 fn incomplete_message(summary: &WalletCheckSummary) -> String {
     let mut parts = Vec::new();
+    let approvals_hint = approvals_hint(summary.wallet_type.as_deref());
     if !summary.missing_approvals.is_empty() {
         parts.push(format!(
-            "Missing approvals: {}. Open polymarket.com and finish the approval prompts there; EVPoly only checks approvals and never sends them.",
+            "Missing approvals: {}. {approvals_hint}",
             summary.missing_approvals.join(", ")
         ));
     } else if summary.approvals_complete == Some(false) {
-        parts.push(
-            "Some approvals are missing. Open polymarket.com and finish the approval prompts there; EVPoly only checks approvals and never sends them."
-                .to_string(),
-        );
+        parts.push(format!("Some approvals are missing. {approvals_hint}"));
     }
     if summary.relayer_key.as_deref() == Some("missing")
         && smart_wallet(summary.wallet_type.as_deref())
     {
         parts.push(
-            "No Relayer API key: trading works, but automatic on-chain actions (redeem, merge, wrap) are off. Add it from polymarket.com -> Settings -> API Keys."
+            "No Relayer API key: the bot cannot set missing approvals or run automatic on-chain actions (redeem, merge, wrap) for this wallet. Add it from polymarket.com -> Settings -> API Keys."
                 .to_string(),
         );
     }
     if parts.is_empty() {
         parts.push("The runtime reported that setup is not complete yet.".to_string());
-        parts.extend(summary.errors.iter().cloned());
     }
+    // Errors such as a Relayer API key address that is not the signer.
+    parts.extend(summary.errors.iter().cloned());
     format!("Setup incomplete. {}", parts.join(" "))
 }
 
@@ -301,7 +330,10 @@ pub fn parse_wallet_check_run(run: &WalletCheckRun) -> WalletCheckSummary {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_wallet_check_run, wallet_check_spawn_error, WalletCheckRun};
+    use super::{
+        parse_wallet_check_run, wallet_check_skipped_bot_running, wallet_check_spawn_error,
+        WalletCheckRun,
+    };
 
     fn run(exit_code: Option<i32>, stdout: &str) -> WalletCheckRun {
         WalletCheckRun {
@@ -343,8 +375,14 @@ mod tests {
             vec!["ExchangeV3".to_string(), "PositionManager".to_string()]
         );
         assert!(summary.message.contains("ExchangeV3, PositionManager"));
-        assert!(summary.message.contains("polymarket.com"));
-        assert!(summary.message.contains("Relayer API key"));
+        // The bot sends missing approvals itself at start; smart wallets need the relayer key.
+        assert!(summary.message.contains(
+            "The bot sets them itself when it starts; smart wallets need the Relayer API key"
+        ));
+        assert!(summary
+            .message
+            .contains("the bot cannot set missing approvals or run automatic on-chain actions"));
+        assert!(!summary.message.contains("never sends"));
     }
 
     #[test]
@@ -355,6 +393,31 @@ mod tests {
         ));
         assert_eq!(summary.state, "incomplete");
         assert!(!summary.message.contains("Relayer API key"));
+        assert!(summary
+            .message
+            .contains("an EOA needs a little POL for gas"));
+    }
+
+    #[test]
+    fn incomplete_message_keeps_runtime_errors_next_to_missing_approvals() {
+        let summary = parse_wallet_check_run(&run(
+            Some(2),
+            r#"{"ok":false,"wallet_type":"safe","clob_auth":"ok","approvals":{"complete":false,"missing":["ExchangeV3"]},"relayer_key":"present","errors":["RELAYER_API_KEY_ADDRESS is not the signer address"]}"#,
+        ));
+        assert_eq!(summary.state, "incomplete");
+        assert!(summary.message.contains("Missing approvals: ExchangeV3."));
+        assert!(summary
+            .message
+            .contains("RELAYER_API_KEY_ADDRESS is not the signer address"));
+    }
+
+    #[test]
+    fn skipped_while_bot_runs_is_a_note_not_a_problem() {
+        let summary = wallet_check_skipped_bot_running();
+        assert_eq!(summary.state, "skipped");
+        assert_eq!(summary.doctor_item_status(), "skipped");
+        assert!(!summary.needs_user());
+        assert!(summary.message.contains("Stop the bot"));
     }
 
     #[test]

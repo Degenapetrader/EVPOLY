@@ -66,10 +66,6 @@ function toggleTimeframeSelection(
   return options.filter((item) => list.includes(item) || item === value);
 }
 
-function sizePreview(baseSize: number, symbolMultiplier: number, timeframeMultiplier = 1) {
-  return (baseSize * symbolMultiplier * timeframeMultiplier).toFixed(2);
-}
-
 type MMSportSettings = BotConfig["strategy_settings"]["mm_sport"];
 type PremarketSettings = BotConfig["strategy_settings"]["premarket"];
 
@@ -631,8 +627,6 @@ export function StrategyEditorPane({
   const selectedCapValue = strategyCapValue(config, selectedStrategy);
   const allowedSymbols = symbolSetForStrategy(selectedStrategy);
   const activeSymbolCount = allowedSymbols.filter((symbol) => config.symbols.includes(symbol)).length;
-  const mmRewardsModeLabel =
-    config.strategy_settings.mm_rewards.market_mode === "hybrid" ? "Hybrid" : "Auto";
   const mmSportUsesDepthRatio = config.strategy_settings.mm_sport.quote_size_mode === "depth_ratio";
   const mmSportQuoteModeLabel = mmSportUsesDepthRatio ? "Depth Ratio" : "Quote Multiple";
   const mmSportInventoryExitLabel =
@@ -649,42 +643,10 @@ export function StrategyEditorPane({
       })
     );
 
-  const patchEndgame = (patch: Partial<BotConfig["strategy_settings"]["endgame"]>) =>
-    setConfig((current) =>
-      updateStrategySettingsSection(current, "endgame", {
-        ...current.strategy_settings.endgame,
-        ...patch,
-      })
-    );
-
-  const patchEVCurve = (patch: Partial<BotConfig["strategy_settings"]["evcurve"]>) =>
-    setConfig((current) =>
-      updateStrategySettingsSection(current, "evcurve", {
-        ...current.strategy_settings.evcurve,
-        ...patch,
-      })
-    );
-
-  const patchSessionBand = (patch: Partial<BotConfig["strategy_settings"]["session_band"]>) =>
-    setConfig((current) =>
-      updateStrategySettingsSection(current, "session_band", {
-        ...current.strategy_settings.session_band,
-        ...patch,
-      })
-    );
-
   const patchEVSnipe = (patch: Partial<BotConfig["strategy_settings"]["evsnipe"]>) =>
     setConfig((current) =>
       updateStrategySettingsSection(current, "evsnipe", {
         ...current.strategy_settings.evsnipe,
-        ...patch,
-      })
-    );
-
-  const patchMMRewards = (patch: Partial<BotConfig["strategy_settings"]["mm_rewards"]>) =>
-    setConfig((current) =>
-      updateStrategySettingsSection(current, "mm_rewards", {
-        ...current.strategy_settings.mm_rewards,
         ...patch,
       })
     );
@@ -722,21 +684,6 @@ export function StrategyEditorPane({
         ...current.size_policy,
         premarket_timeframe_multipliers: {
           ...current.size_policy.premarket_timeframe_multipliers,
-          [key]: value,
-        },
-      },
-    }));
-
-  const updateEVCurveTimeframeMultiplier = (
-    key: keyof BotConfig["size_policy"]["evcurve_timeframe_multipliers"],
-    value: number
-  ) =>
-    setConfig((current) => ({
-      ...current,
-      size_policy: {
-        ...current.size_policy,
-        evcurve_timeframe_multipliers: {
-          ...current.size_policy.evcurve_timeframe_multipliers,
           [key]: value,
         },
       },
@@ -802,16 +749,12 @@ export function StrategyEditorPane({
             <div className="metric-value">
               {strategySupportsSymbols(selectedStrategy)
                 ? `${activeSymbolCount} symbols`
-                : selectedStrategy === "mm_rewards"
-                  ? mmRewardsModeLabel
-                  : mmSportQuoteModeLabel}
+                : mmSportQuoteModeLabel}
             </div>
             <div className="metric-detail">
               {strategySupportsSymbols(selectedStrategy)
                 ? `${allowedSymbols.join(", ")}`
-                : selectedStrategy === "mm_rewards"
-                  ? "Rewards markets can stay fully automatic or blend in your own slugs."
-                  : `${mmSportQuoteModeLabel} sizing with ${mmSportInventoryExitLabel} inventory cleanup.`}
+                : `${mmSportQuoteModeLabel} sizing with ${mmSportInventoryExitLabel} inventory cleanup.`}
             </div>
           </div>
         </div>
@@ -1204,70 +1147,8 @@ export function StrategyEditorPane({
     );
   };
 
-  const renderEVCurveMultiplierCard = () => (
-    <div className="space-y-4">
-      <div className="surface-panel">
-        <div className="surface-panel__header">
-          <div className="surface-panel__copy">
-            <h2 className="surface-panel__title">EVCurve Timeframe Multipliers</h2>
-            <p className="surface-panel__subtitle">
-              Effective size = base size x symbol multiplier x timeframe multiplier.
-            </p>
-          </div>
-        </div>
-        <div className="surface-panel__body">
-          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-            {Object.entries(config.size_policy.evcurve_timeframe_multipliers).map(([key, value]) => (
-              <div key={key}>
-                <label className="field-label">{timeframeLabel(key)}</label>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.05"
-                  value={value}
-                  disabled={!canEdit}
-                  onChange={(event) =>
-                    updateEVCurveTimeframeMultiplier(
-                      key as keyof BotConfig["size_policy"]["evcurve_timeframe_multipliers"],
-                      parseNonNegative(event.target.value, value)
-                    )
-                  }
-                  className="field-input"
-                />
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      <div className="surface-panel surface-panel--subtle">
-        <div className="surface-panel__body">
-            <div className="metric-label">Sizing Preview</div>
-          <div className="metric-value">
-            BTC 1H ={" "}
-            {sizePreview(
-              config.sizing.evcurve,
-              config.size_policy.symbol_multipliers.btc,
-              config.size_policy.evcurve_timeframe_multipliers.h1
-            )}{" "}
-            pUSD
-          </div>
-          <div className="metric-detail">
-            SOL 4H ={" "}
-            {sizePreview(
-              config.sizing.evcurve,
-              config.size_policy.symbol_multipliers.sol,
-              config.size_policy.evcurve_timeframe_multipliers.h4
-            )}{" "}
-            pUSD
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-
   const renderRisk = () => {
-    if (selectedStrategy === "evsnipe" || selectedStrategy === "mm_rewards" || selectedStrategy === "mm_sport") {
+    if (selectedStrategy === "evsnipe" || selectedStrategy === "mm_sport") {
       return null;
     }
 
@@ -1284,64 +1165,6 @@ export function StrategyEditorPane({
               strategyTimeframeOptions("premarket"),
               config.strategy_settings.premarket.timeframes,
               (next) => patchPremarket({ timeframes: next })
-            )}
-          </>
-        ) : null}
-
-        {selectedStrategy === "endgame" ? (
-          <>
-            <div className="surface-panel">
-              <div className="surface-panel__header">
-                <div className="surface-panel__copy">
-                  <h2 className="surface-panel__title">Period Controls</h2>
-                  <p className="surface-panel__subtitle">
-                    Limit how much Endgame can deploy in each event period.
-                  </p>
-                </div>
-              </div>
-              <div className="surface-panel__body">
-                <label className="field-label">Per-Period Cap (pUSD)</label>
-                <input
-                  type="number"
-                  min="0"
-                  step="1"
-                  value={config.strategy_settings.endgame.per_period_cap_usd}
-                  disabled={!canEdit}
-                  onChange={(event) =>
-                    patchEndgame({
-                      per_period_cap_usd: parseNonNegative(
-                        event.target.value,
-                        config.strategy_settings.endgame.per_period_cap_usd
-                      ),
-                    })
-                  }
-                  className="field-input"
-                />
-              </div>
-            </div>
-          </>
-        ) : null}
-
-        {selectedStrategy === "evcurve" ? (
-          <>
-            {renderTimeframeChoiceCard(
-              "Timeframes",
-              "Enable or disable the EVCurve legs you want active.",
-              strategyTimeframeOptions("evcurve"),
-              config.strategy_settings.evcurve.timeframes,
-              (next) => patchEVCurve({ timeframes: next })
-            )}
-          </>
-        ) : null}
-
-        {selectedStrategy === "session_band" ? (
-          <>
-            {renderTimeframeChoiceCard(
-              "Timeframes",
-              "Choose which S-Band windows can trade.",
-              strategyTimeframeOptions("session_band"),
-              config.strategy_settings.session_band.timeframes,
-              (next) => patchSessionBand({ timeframes: next })
             )}
           </>
         ) : null}
@@ -1403,108 +1226,9 @@ export function StrategyEditorPane({
       );
     }
 
-    if (selectedStrategy === "endgame") {
-      const endgame = config.strategy_settings.endgame;
-      const tickSplit = [
-        ["tick0_multiplier", "Tick 0"],
-        ["tick1_multiplier", "Tick 1"],
-        ["tick2_multiplier", "Tick 2"],
-      ] as const;
-      const tickSplitTotal = tickSplit.reduce((total, [key]) => total + endgame[key], 0);
-
-      return (
-        <div className="space-y-4">
-          {renderSymbolMultiplierCard()}
-          <div className="surface-panel">
-            <div className="surface-panel__header">
-              <div className="surface-panel__copy">
-                <h2 className="surface-panel__title">Tick Split</h2>
-                <p className="surface-panel__subtitle">
-                  Split the base size across Tick 0, Tick 1, and Tick 2.
-                </p>
-              </div>
-            </div>
-            <div className="surface-panel__body grid gap-4">
-              <div className="grid gap-4 md:grid-cols-3">
-                {tickSplit.map(([key, label]) => (
-                  <div key={key}>
-                    <label className="field-label">{label}</label>
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.05"
-                      value={endgame[key]}
-                      disabled={!canEdit}
-                      onChange={(event) =>
-                        patchEndgame({
-                          [key]: parseNonNegative(event.target.value, endgame[key]),
-                        })
-                      }
-                      className="field-input"
-                    />
-                  </div>
-                ))}
-              </div>
-              <div className="metric-detail">
-                Current total: {Math.round(tickSplitTotal * 100)}% | Rail tooltip:{" "}
-                {tickSplit.map(([key]) => Math.round(endgame[key] * 100)).join(" / ")}
-              </div>
-            </div>
-          </div>
-        </div>
-      );
-    }
-
-    if (selectedStrategy === "evcurve") {
-      const evcurve = config.strategy_settings.evcurve;
-      return (
-        <div className="space-y-4">
-          <div className="surface-panel">
-            <div className="surface-panel__header">
-              <div className="surface-panel__copy">
-                <h2 className="surface-panel__title">Sizing Model</h2>
-                <p className="surface-panel__subtitle">
-                  Daily size is derived from the shared symbol multiplier and the EVCurve timeframe multiplier.
-                </p>
-              </div>
-            </div>
-            <div className="surface-panel__body space-y-4">
-              <div>
-                <label className="field-label">1D Enabled</label>
-                {renderBooleanChoice(
-                  evcurve.d1_enabled,
-                  (next) => patchEVCurve({ d1_enabled: next }),
-                  !canEdit
-                )}
-              </div>
-              <div>
-                <div className="metric-label">Formula</div>
-                <div className="metric-value">Base Size x Symbol Multiplier x Timeframe Multiplier</div>
-                <div className="metric-detail">
-                  The old D1 cap field is no longer shown here because it did not represent per-trade daily size.
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {renderSymbolMultiplierCard()}
-          {renderEVCurveMultiplierCard()}
-        </div>
-      );
-    }
-
-    if (selectedStrategy === "session_band") {
-      return (
-        <div className="space-y-4">
-          {renderSymbolMultiplierCard()}
-        </div>
-      );
-    }
-
     if (selectedStrategy === "evsnipe") {
       const evsnipe = config.strategy_settings.evsnipe;
       const preHitRatio = evsnipe.pre_hit_enabled ? evsnipe.pre_leg_ratio : evsnipe.saved_pre_leg_ratio;
-      const strikeWindowPercent = Number((evsnipe.strike_window_pct * 100).toFixed(4));
       return (
         <div className="grid gap-4 xl:grid-cols-2">
           <div className="surface-panel">
@@ -1573,34 +1297,14 @@ export function StrategyEditorPane({
           <div className="surface-panel">
             <div className="surface-panel__header">
                 <div className="surface-panel__copy">
-                  <h2 className="surface-panel__title">Strike Window</h2>
+                  <h2 className="surface-panel__title">Expiry Window</h2>
                   <p className="surface-panel__subtitle">
-                    Keep the hit-market watchlist focused on the expiry and strike range you want.
+                    Keep the hit-market watchlist focused on markets that end soon enough. The
+                    runtime watches strikes within 20% of the current price; that range is fixed.
                   </p>
                 </div>
             </div>
             <div className="surface-panel__body grid gap-4">
-              <div>
-                <label className="field-label">Strike Window (%)</label>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.1"
-                  value={strikeWindowPercent}
-                  disabled={!canEdit}
-                  onChange={(event) =>
-                    patchEVSnipe({
-                      strike_window_pct:
-                        parseNonNegative(event.target.value, strikeWindowPercent) / 100,
-                    })
-                  }
-                  className="field-input"
-                />
-                <p className="mt-2 text-sm text-[var(--text-secondary)]">
-                  Watches hit markets whose strike is within this percent of the current spot
-                  price. Example: 10 means within 10% of spot.
-                </p>
-              </div>
               <div>
                 <label className="field-label">Max Days To Expiry</label>
                 <input
@@ -1619,193 +1323,6 @@ export function StrategyEditorPane({
                   }
                   className="field-input"
                 />
-              </div>
-            </div>
-          </div>
-        </div>
-      );
-    }
-
-    if (selectedStrategy === "mm_rewards") {
-      const mmRewards = config.strategy_settings.mm_rewards;
-      return (
-        <div className="space-y-4">
-          <div className="surface-panel">
-            <div className="surface-panel__header">
-              <div className="surface-panel__copy">
-                <h2 className="surface-panel__title">Min Share Multiple</h2>
-                <p className="surface-panel__subtitle">
-                  Set how aggressively MM Rewards targets the reward minimum shares.
-                </p>
-              </div>
-            </div>
-            <div className="surface-panel__body">
-              <label className="field-label">Min Share Multiple</label>
-              <input
-                type="number"
-                min="0"
-                step="0.1"
-                value={config.mm_tuning.rewards_min_share_multiple}
-                disabled={!canEdit}
-                onChange={(event) =>
-                  setConfig((current) => ({
-                    ...current,
-                    mm_tuning: {
-                      ...current.mm_tuning,
-                      rewards_min_share_multiple: parseNonNegative(
-                        event.target.value,
-                        current.mm_tuning.rewards_min_share_multiple
-                      ),
-                    },
-                  }))
-                }
-                className="field-input"
-              />
-            </div>
-          </div>
-
-          <div className="grid gap-4 xl:grid-cols-2">
-            <div className="surface-panel">
-              <div className="surface-panel__header">
-                <div className="surface-panel__copy">
-                  <h2 className="surface-panel__title">Market Selection</h2>
-                  <p className="surface-panel__subtitle">
-                    Control how MM Rewards chooses scanner markets and how often it rotates them.
-                  </p>
-                </div>
-              </div>
-              <div className="surface-panel__body grid gap-5">
-                <div>
-                  <label className="field-label">Market Mode</label>
-                  <select
-                    value={mmRewards.market_mode}
-                    disabled={!canEdit}
-                    onChange={(event) =>
-                      patchMMRewards({
-                        market_mode: event.target.value as BotConfig["strategy_settings"]["mm_rewards"]["market_mode"],
-                      })
-                    }
-                    className="field-input"
-                  >
-                    <option value="auto">Auto</option>
-                    <option value="hybrid">Hybrid</option>
-                  </select>
-                  <p className="mt-2 text-sm text-[var(--text-secondary)]">
-                    {mmRewards.market_mode === "hybrid"
-                      ? "Hybrid keeps auto discovery and adds the slugs you list below."
-                      : "Auto picks markets from the reward scanner for you."}
-                  </p>
-                </div>
-                {mmRewards.market_mode === "hybrid" ? (
-                  <div>
-                    <label className="field-label">Single Market Slugs</label>
-                    <input
-                      type="text"
-                      value={mmRewards.single_market_slugs}
-                      disabled={!canEdit}
-                      onChange={(event) =>
-                        patchMMRewards({ single_market_slugs: event.target.value })
-                      }
-                      className="field-input"
-                    />
-                    <p className="mt-2 text-sm text-[var(--text-secondary)]">
-                      Add comma-separated slugs or full market URLs to keep in the hybrid pool.
-                    </p>
-                  </div>
-                ) : null}
-                <div className="grid gap-4 md:grid-cols-2">
-                  <div>
-                    <label className="field-label">Auto Top N</label>
-                    <input
-                      type="number"
-                      min="0"
-                      step="1"
-                      value={mmRewards.auto_top_n}
-                      disabled={!canEdit}
-                      onChange={(event) =>
-                        patchMMRewards({
-                          auto_top_n: parseNonNegative(event.target.value, mmRewards.auto_top_n),
-                        })
-                      }
-                      className="field-input"
-                    />
-                    <p className="mt-2 text-sm text-[var(--text-secondary)]">
-                      Auto mode only considers the top N ranked reward markets each refresh. Lower
-                      values stay selective; higher values scan wider.
-                    </p>
-                  </div>
-                  <div>
-                    <label className="field-label">Refresh Sec</label>
-                    <input
-                      type="number"
-                      min="0"
-                      step="1"
-                      value={mmRewards.auto_refresh_sec}
-                      disabled={!canEdit}
-                      onChange={(event) =>
-                        patchMMRewards({
-                          auto_refresh_sec: parseNonNegative(
-                            event.target.value,
-                            mmRewards.auto_refresh_sec
-                          ),
-                        })
-                      }
-                      className="field-input"
-                    />
-                    <p className="mt-2 text-sm text-[var(--text-secondary)]">
-                      How often MM Rewards reruns auto market selection and refreshes the pool.
-                    </p>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div className="surface-panel">
-              <div className="surface-panel__header">
-                <div className="surface-panel__copy">
-                  <h2 className="surface-panel__title">Filters</h2>
-                  <p className="surface-panel__subtitle">
-                    Keep MM Rewards away from unwanted markets or oversized reward floors.
-                  </p>
-                </div>
-              </div>
-              <div className="surface-panel__body grid gap-4">
-                <div>
-                  <label className="field-label">Blacklist Keywords</label>
-                  <input
-                    type="text"
-                    value={mmRewards.blacklist_keywords}
-                    disabled={!canEdit}
-                    onChange={(event) => patchMMRewards({ blacklist_keywords: event.target.value })}
-                    className="field-input"
-                  />
-                  <p className="mt-2 text-sm text-[var(--text-secondary)]">
-                    Comma-separated words or phrases that should keep MM Rewards away from matching
-                    markets.
-                  </p>
-                </div>
-                <div>
-                  <label className="field-label">Reward Min Shares Cap</label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="1"
-                    value={mmRewards.reward_min_shares_cap}
-                    disabled={!canEdit}
-                    onChange={(event) =>
-                      patchMMRewards({
-                        reward_min_shares_cap: parseNonNegative(
-                          event.target.value,
-                          mmRewards.reward_min_shares_cap
-                        ),
-                      })
-                      }
-                      className="field-input"
-                    />
-                  <p className="mt-2 text-sm text-[var(--text-secondary)]">
-                    Optional ceiling for oversized reward floors. Set `0` to ignore this filter.
-                  </p>
-                </div>
               </div>
             </div>
           </div>

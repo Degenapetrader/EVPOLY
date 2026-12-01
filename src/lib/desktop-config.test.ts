@@ -1,22 +1,51 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_CONFIG,
-  VISIBLE_STRATEGIES,
+  STRATEGIES,
+  enabledStrategyCount,
   mergeConfig,
   strategyControlSuffix,
   strategySizeValue,
+  strategySummary,
+  strategyTooltip,
   updateStrategySize,
 } from "./desktop-config";
 import type { BotConfig } from "./tauri-commands";
 
 describe("desktop config strategy defaults", () => {
-  it("hides retired strategies and disables them for new and saved profiles", () => {
-    const restored = mergeConfig({ strategies: { endgame: true, evcurve: true, session_band: true } } as Partial<BotConfig>);
-    for (const key of ["endgame", "evcurve", "session_band"] as const) {
-      expect(DEFAULT_CONFIG.strategies[key]).toBe(false);
-      expect(restored.strategies[key]).toBe(false);
-      expect(VISIBLE_STRATEGIES.some((strategy) => strategy.key === key)).toBe(false);
+  it("lists only the live strategies and drops retired toggles from saved profiles", () => {
+    expect(STRATEGIES.map((strategy) => strategy.key)).toEqual(["premarket", "evsnipe", "mm_sport"]);
+    expect(Object.keys(DEFAULT_CONFIG.strategies).sort()).toEqual(["evsnipe", "mm_sport", "premarket"]);
+    expect(Object.keys(mergeConfig(null).strategy_settings).sort()).toEqual([
+      "evsnipe",
+      "mm_sport",
+      "premarket",
+    ]);
+
+    const restored = mergeConfig({
+      strategies: {
+        premarket: false,
+        endgame: true,
+        evcurve: true,
+        session_band: true,
+        mm_rewards: true,
+      },
+    } as unknown as Partial<BotConfig>);
+    expect(restored.strategies).toEqual({ premarket: false, evsnipe: true, mm_sport: false });
+    expect(enabledStrategyCount(restored)).toBe(1);
+  });
+
+  it("describes the strategies as the 2.7.0 runtime runs them", () => {
+    expect(strategySummary("premarket")).toContain("5m, 15m, 1h and 4h");
+    expect(strategySummary("premarket")).toContain("both sides");
+    for (const strategy of STRATEGIES) {
+      const copy = `${strategySummary(strategy.key)} ${strategyTooltip(strategy.key)}`;
+      expect(copy).not.toMatch(/alpha|EVPlus checks|crowd reacts/i);
     }
+  });
+
+  it("has no EVSnipe strike window setting (the runtime fixes it)", () => {
+    expect(Object.keys(DEFAULT_CONFIG.strategy_settings.evsnipe)).not.toContain("strike_window_pct");
   });
 });
 
@@ -150,7 +179,6 @@ describe("desktop config MM 2.0 sizing profiles", () => {
   it("falls back missing Non-S sizing fields to Sport values", () => {
     const merged = mergeConfig({
       mm_tuning: {
-        rewards_min_share_multiple: 1,
         sport_quote_size_multiplier: 2,
       },
       strategy_settings: {

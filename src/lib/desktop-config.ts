@@ -9,24 +9,15 @@ import { DEFAULT_SIGNATURE_TYPE } from "./wallet-setup";
 export const CORE_SYMBOLS = ["BTC", "ETH", "SOL", "XRP"] as const;
 export const EXTRA_SYMBOLS = ["DOGE", "BNB", "HYPE"] as const;
 
+// The strategies the 2.7.0 runtime runs. Endgame, EVCurve, SessionBand and MM Rewards are
+// retired; the Rust config_io still forces the old Endgame/EVCurve/SessionBand toggles off.
 export const STRATEGIES = [
   {
     key: "premarket",
     label: "Premarket",
-    summary: "Looks for early price moves before the crowd reacts.",
-    tooltip: "Early ladder entries before the crowd reacts.",
-  },
-  {
-    key: "evcurve",
-    label: "EVCurve",
-    summary: "Trades curve-based setups when the price path lines up.",
-    tooltip: "Curve-based entries when price and EVPlus checks align.",
-  },
-  {
-    key: "session_band",
-    label: "S-Band",
-    summary: "Trades late-window S-Band setups with EVPlus checks.",
-    tooltip: "Late-window S-Band entries with local sizing and EVPlus checks.",
+    summary:
+      "Places a fixed ladder of buy orders on both sides (Up and Down) about 4 minutes before 5m, 15m, 1h and 4h crypto Up/Down markets open.",
+    tooltip: "Pre-open Up and Down ladder on 5m, 15m, 1h and 4h markets.",
   },
   {
     key: "evsnipe",
@@ -35,28 +26,13 @@ export const STRATEGIES = [
     tooltip: "Pre-hit and confirm-hit entries on discovered hit setups.",
   },
   {
-    key: "mm_rewards",
-    label: "MM Rewards",
-    summary: "Refreshes quotes on rewards markets automatically.",
-    tooltip: "Auto-quote reward markets using ranking and filters.",
-  },
-  {
     key: "mm_sport",
     label: "MM 2.0",
-    summary: "Quotes selected reward markets with Alpha risk gating.",
+    summary:
+      "Quotes both sides of reward-paying markets (sports by default) with pUSD caps and exits inventory after fills.",
     tooltip: "Quote selected reward markets with pUSD caps and inventory-aware exits.",
   },
-  {
-    key: "endgame",
-    label: "Endgame",
-    summary: "Waits for late pricing edges before taking the trade.",
-    tooltip: "Late sweep entries near open or resolution.",
-  },
 ] as const;
-
-export const VISIBLE_STRATEGIES = STRATEGIES.filter(
-  (strategy) => !["mm_rewards", "session_band", "endgame", "evcurve"].includes(strategy.key)
-);
 
 export type StrategyKey = (typeof STRATEGIES)[number]["key"];
 export type StrategyEditorSection = "general" | "risk" | "symbols" | "advanced";
@@ -65,17 +41,11 @@ type Timeframe = "5m" | "15m" | "1h" | "4h" | "1d";
 
 const ALL_TIMEFRAMES: readonly Timeframe[] = ["5m", "15m", "1h", "4h", "1d"] as const;
 const PREMARKET_TIMEFRAMES: readonly Timeframe[] = ["5m", "15m", "1h", "4h"] as const;
-const ENDGAME_TIMEFRAMES: readonly Timeframe[] = ["5m", "15m"] as const;
-const SESSIONBAND_TIMEFRAMES: readonly Timeframe[] = ["5m", "15m", "1h", "4h"] as const;
 export type PremarketLadderBucket = "m5" | "non_m5";
 export const PREMARKET_LADDER_BASE_PRICES: Record<PremarketLadderBucket, number[]> = {
   m5: [0.31, 0.26, 0.22, 0.16, 0.09, 0.03],
   non_m5: [0.4, 0.3, 0.24, 0.18, 0.12, 0.06],
 };
-
-function normalizeMMRewardsMarketMode(value: string | undefined) {
-  return value?.trim().toLowerCase() === "hybrid" ? "hybrid" : "auto";
-}
 
 export function normalizePremarketLadderMode(value: string | undefined): PremarketLadderMode {
   const normalized = value?.trim().toLowerCase();
@@ -208,13 +178,6 @@ function normalizeWeekendPolicy(value: string | undefined): WeekendPolicy {
   return value?.trim().toLowerCase() === "pause" ? "pause" : "off";
 }
 
-export interface DashboardStrategyEditorState {
-  selectedStrategy: StrategyKey;
-  visibleSections: StrategyEditorSection[];
-  dirty: boolean;
-  hasActiveProfile: boolean;
-}
-
 const DEFAULT_STRATEGY_SETTINGS: StrategySettings = {
   premarket: {
     tp_enabled: true,
@@ -231,43 +194,12 @@ const DEFAULT_STRATEGY_SETTINGS: StrategySettings = {
       h4: 180,
     },
   },
-  endgame: {
-    timeframes: [...ENDGAME_TIMEFRAMES],
-    per_period_cap_usd: 10000,
-    tick0_multiplier: 0.2,
-    tick1_multiplier: 0.4,
-    tick2_multiplier: 0.4,
-  },
-  evcurve: {
-    timeframes: ["15m", "1h", "4h", "1d"],
-    min_buy_price: 0.6,
-    d1_enabled: true,
-    d1_cap_usd: 10000,
-  },
-  session_band: {
-    timeframes: ["5m", "15m", "1h", "4h"],
-    flip_threshold_pct: 2,
-    tau2_enabled: true,
-    tau1_enabled: true,
-    tau2_multiplier: 0.3,
-    tau1_multiplier: 0.7,
-  },
   evsnipe: {
     pre_hit_enabled: true,
     pre_leg_ratio: 0.3,
     saved_pre_leg_ratio: 0.3,
     pre_trigger_bps: 1,
-    strike_window_pct: 0.1,
     max_days_to_expiry: 30,
-  },
-  mm_rewards: {
-    market_mode: "auto",
-    single_market_slugs: "",
-    auto_top_n: 80,
-    auto_refresh_sec: 900,
-    auto_rank_budget_usd: 2000,
-    blacklist_keywords: "",
-    reward_min_shares_cap: 0,
   },
   mm_sport: {
     discovery_route: "sports",
@@ -338,12 +270,6 @@ const DEFAULT_SIZE_POLICY = {
     h4: 1.25,
     d1: 1.25,
   },
-  evcurve_timeframe_multipliers: {
-    m15: 0.75,
-    h1: 1.0,
-    h4: 1.25,
-    d1: 1.25,
-  },
 } satisfies BotConfig["size_policy"];
 
 export const DEFAULT_CONFIG: BotConfig = {
@@ -357,29 +283,18 @@ export const DEFAULT_CONFIG: BotConfig = {
   symbols: ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"],
   strategies: {
     premarket: true,
-    endgame: false,
-    evcurve: false,
-    session_band: false,
     evsnipe: true,
-    mm_rewards: false,
     mm_sport: false,
   },
   sizing: {
     premarket: 10,
-    endgame: 50,
-    evcurve: 10,
-    session_band: 10,
     evsnipe_per_hit: 5,
   },
   caps: {
     premarket: 100000,
-    endgame: 100000,
-    evcurve: 100000,
-    session_band: 100000,
     evsnipe: 10000,
   },
   mm_tuning: {
-    rewards_min_share_multiple: 1.0,
     sport_quote_size_multiplier: 1.2,
     nonsport_quote_size_multiplier: 1.2,
   },
@@ -446,13 +361,11 @@ export function mergeConfig(saved: Partial<BotConfig> | null | undefined): BotCo
     ...DEFAULT_CONFIG,
     ...saved,
     weekend_policy: normalizeWeekendPolicy(saved?.weekend_policy),
+    // Only the live strategies; toggles of retired ones in older saved data are dropped.
     strategies: {
-      ...DEFAULT_CONFIG.strategies,
-      ...saved?.strategies,
-      endgame: false,
-      evcurve: false,
-      session_band: false,
-      mm_rewards: false,
+      premarket: saved?.strategies?.premarket ?? DEFAULT_CONFIG.strategies.premarket,
+      evsnipe: saved?.strategies?.evsnipe ?? DEFAULT_CONFIG.strategies.evsnipe,
+      mm_sport: saved?.strategies?.mm_sport ?? DEFAULT_CONFIG.strategies.mm_sport,
     },
     sizing: {
       ...DEFAULT_CONFIG.sizing,
@@ -480,10 +393,6 @@ export function mergeConfig(saved: Partial<BotConfig> | null | undefined): BotCo
         ...DEFAULT_CONFIG.size_policy.premarket_timeframe_multipliers,
         ...saved?.size_policy?.premarket_timeframe_multipliers,
       },
-      evcurve_timeframe_multipliers: {
-        ...DEFAULT_CONFIG.size_policy.evcurve_timeframe_multipliers,
-        ...saved?.size_policy?.evcurve_timeframe_multipliers,
-      },
     },
     strategy_settings: {
       ...DEFAULT_CONFIG.strategy_settings,
@@ -506,27 +415,6 @@ export function mergeConfig(saved: Partial<BotConfig> | null | undefined): BotCo
           ...DEFAULT_CONFIG.strategy_settings.premarket.cancel_after_open_sec,
           ...savedPremarket?.cancel_after_open_sec,
         },
-      },
-      endgame: {
-        ...DEFAULT_CONFIG.strategy_settings.endgame,
-        ...saved?.strategy_settings?.endgame,
-        timeframes: [...ENDGAME_TIMEFRAMES],
-      },
-      evcurve: {
-        ...DEFAULT_CONFIG.strategy_settings.evcurve,
-        ...saved?.strategy_settings?.evcurve,
-        timeframes:
-          saved?.strategy_settings?.evcurve?.timeframes?.length
-            ? saved.strategy_settings.evcurve.timeframes
-            : DEFAULT_CONFIG.strategy_settings.evcurve.timeframes,
-      },
-      session_band: {
-        ...DEFAULT_CONFIG.strategy_settings.session_band,
-        ...saved?.strategy_settings?.session_band,
-        timeframes:
-          saved?.strategy_settings?.session_band?.timeframes?.length
-            ? saved.strategy_settings.session_band.timeframes
-            : DEFAULT_CONFIG.strategy_settings.session_band.timeframes,
       },
       evsnipe: (() => {
         const merged = {
@@ -553,11 +441,6 @@ export function mergeConfig(saved: Partial<BotConfig> | null | undefined): BotCo
             : savedRatio,
         };
       })(),
-      mm_rewards: {
-        ...DEFAULT_CONFIG.strategy_settings.mm_rewards,
-        ...saved?.strategy_settings?.mm_rewards,
-        market_mode: normalizeMMRewardsMarketMode(saved?.strategy_settings?.mm_rewards?.market_mode),
-      },
       mm_sport: {
         ...DEFAULT_CONFIG.strategy_settings.mm_sport,
         ...savedMmSport,
@@ -687,26 +570,8 @@ export function updateStrategySize(
   if (strategy === "premarket") {
     return { ...config, sizing: { ...config.sizing, premarket: value } };
   }
-  if (strategy === "endgame") {
-    return { ...config, sizing: { ...config.sizing, endgame: value } };
-  }
-  if (strategy === "evcurve") {
-    return { ...config, sizing: { ...config.sizing, evcurve: value } };
-  }
-  if (strategy === "session_band") {
-    return { ...config, sizing: { ...config.sizing, session_band: value } };
-  }
   if (strategy === "evsnipe") {
     return { ...config, sizing: { ...config.sizing, evsnipe_per_hit: value } };
-  }
-  if (strategy === "mm_rewards") {
-    return {
-      ...config,
-      mm_tuning: {
-        ...config.mm_tuning,
-        rewards_min_share_multiple: value,
-      },
-    };
   }
   if (strategy === "mm_sport" && config.strategy_settings.mm_sport.discovery_route === "dual") {
     return config;
@@ -760,15 +625,6 @@ export function updateStrategyCap(
 ): BotConfig {
   if (strategy === "premarket") {
     return { ...config, caps: { ...config.caps, premarket: value } };
-  }
-  if (strategy === "endgame") {
-    return { ...config, caps: { ...config.caps, endgame: value } };
-  }
-  if (strategy === "evcurve") {
-    return { ...config, caps: { ...config.caps, evcurve: value } };
-  }
-  if (strategy === "session_band") {
-    return { ...config, caps: { ...config.caps, session_band: value } };
   }
   if (strategy === "evsnipe") {
     return { ...config, caps: { ...config.caps, evsnipe: value } };
@@ -844,11 +700,11 @@ export function normalizeSymbols(symbols: string[]): string[] {
 }
 
 export function strategyAllowsExtraSymbols(strategy: StrategyKey): boolean {
-  return strategy === "endgame" || strategy === "evsnipe";
+  return strategy === "evsnipe";
 }
 
 export function strategySupportsSymbols(strategy: StrategyKey): boolean {
-  return strategy !== "mm_rewards" && strategy !== "mm_sport";
+  return strategy !== "mm_sport";
 }
 
 export function symbolSetForStrategy(strategy: StrategyKey): string[] {
@@ -858,7 +714,7 @@ export function symbolSetForStrategy(strategy: StrategyKey): string[] {
 }
 
 export function strategySections(strategy: StrategyKey): StrategyEditorSection[] {
-  if (strategy === "mm_rewards" || strategy === "mm_sport") {
+  if (strategy === "mm_sport") {
     return ["general", "advanced"];
   }
   if (strategy === "evsnipe") {
@@ -869,8 +725,6 @@ export function strategySections(strategy: StrategyKey): StrategyEditorSection[]
 
 export function strategySizeLabel(strategy: StrategyKey, config?: BotConfig): string {
   if (strategy === "evsnipe") return "Size Per Hit (pUSD)";
-  if (strategy === "mm_rewards") return "Min Share Multiple";
-  if (strategy === "endgame") return "Base Size (Shares)";
   if (strategy === "mm_sport") {
     return config && mmSportUsesDepthRatio(config) ? "Max Share Ratio" : "Quote Size Multiplier";
   }
@@ -879,11 +733,7 @@ export function strategySizeLabel(strategy: StrategyKey, config?: BotConfig): st
 
 export function strategySizeValue(config: BotConfig, strategy: StrategyKey): number {
   if (strategy === "premarket") return config.sizing.premarket;
-  if (strategy === "endgame") return config.sizing.endgame;
-  if (strategy === "evcurve") return config.sizing.evcurve;
-  if (strategy === "session_band") return config.sizing.session_band;
   if (strategy === "evsnipe") return config.sizing.evsnipe_per_hit;
-  if (strategy === "mm_rewards") return config.mm_tuning.rewards_min_share_multiple;
   if (strategy === "mm_sport" && mmSportUsesNonSportRailProfile(config)) {
     if (mmSportUsesDepthRatio(config)) {
       return config.strategy_settings.mm_sport.nonsport_max_share_ratio;
@@ -896,9 +746,6 @@ export function strategySizeValue(config: BotConfig, strategy: StrategyKey): num
 
 export function strategyCapValue(config: BotConfig, strategy: StrategyKey): number | null {
   if (strategy === "premarket") return config.caps.premarket;
-  if (strategy === "endgame") return config.caps.endgame;
-  if (strategy === "evcurve") return config.caps.evcurve;
-  if (strategy === "session_band") return config.caps.session_band;
   if (strategy === "evsnipe") return config.caps.evsnipe;
   return null;
 }
@@ -919,12 +766,8 @@ export function strategyControlSuffix(strategy: StrategyKey, config?: BotConfig)
   switch (strategy) {
     case "evsnipe":
       return "/HIT";
-    case "mm_rewards":
-      return "x";
     case "mm_sport":
       return config && mmSportUsesDepthRatio(config) ? "DEPTH" : "MULT";
-    case "endgame":
-      return "SHARE";
     default:
       return "pUSD";
   }
@@ -934,16 +777,8 @@ export function strategyControlTooltip(config: BotConfig, strategy: StrategyKey)
   switch (strategy) {
     case "premarket":
       return "Base pUSD budget for Premarket entries.";
-    case "endgame":
-      return "Base share size for Endgame.";
-    case "evcurve":
-      return "Base pUSD budget for each EVCurve setup.";
-    case "session_band":
-      return "Base pUSD budget for S-Band entries.";
     case "evsnipe":
       return "Size used for each EVSnipe hit leg.";
-    case "mm_rewards":
-      return "Multiplier applied to the reward minimum shares target.";
     case "mm_sport":
       return mmSportUsesDepthRatio(config)
         ? "Depth Ratio mode sizes from visible depth and pUSD collateral."
@@ -957,12 +792,6 @@ export function strategyTimeframeOptions(strategy: StrategyKey): readonly Timefr
   switch (strategy) {
     case "premarket":
       return PREMARKET_TIMEFRAMES;
-    case "session_band":
-      return SESSIONBAND_TIMEFRAMES;
-    case "evcurve":
-      return ["15m", "1h", "4h", "1d"];
-    case "endgame":
-      return ENDGAME_TIMEFRAMES;
     default:
       return ALL_TIMEFRAMES;
   }

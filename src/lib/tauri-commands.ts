@@ -354,9 +354,12 @@ export type SetupDoctorItemStatus =
   | "skipped"
   | "failed";
 
-/** Result of the bundled runtime's `--wallet-check` self-check (no orders, no transactions). */
+/**
+ * Result of the bundled runtime's `--wallet-check` self-check (no orders, no transactions).
+ * `skipped`: Setup Doctor did not run the check because the bot is running.
+ */
 export interface WalletCheckSummary {
-  state: "ready" | "incomplete" | "error" | "unsupported" | string;
+  state: "ready" | "incomplete" | "error" | "unsupported" | "skipped" | string;
   message: string;
   exit_code: number | null;
   version: string | null;
@@ -416,49 +419,12 @@ export interface PremarketSettings {
   };
 }
 
-export interface EndgameSettings {
-  timeframes: string[];
-  per_period_cap_usd: number;
-  tick0_multiplier: number;
-  tick1_multiplier: number;
-  tick2_multiplier: number;
-}
-
-export interface EVCurveSettings {
-  timeframes: string[];
-  min_buy_price: number;
-  d1_enabled: boolean;
-  d1_cap_usd: number;
-}
-
-export interface SessionBandSettings {
-  timeframes: string[];
-  flip_threshold_pct: number;
-  tau2_enabled: boolean;
-  tau1_enabled: boolean;
-  tau2_multiplier: number;
-  tau1_multiplier: number;
-}
-
 export interface EVSnipeSettings {
   pre_hit_enabled: boolean;
   pre_leg_ratio: number;
   saved_pre_leg_ratio: number;
   pre_trigger_bps: number;
-  strike_window_pct: number;
   max_days_to_expiry: number;
-}
-
-export type MMRewardsMarketMode = "auto" | "hybrid";
-
-export interface MMRewardsSettings {
-  market_mode: MMRewardsMarketMode;
-  single_market_slugs: string;
-  auto_top_n: number;
-  auto_refresh_sec: number;
-  auto_rank_budget_usd: number;
-  blacklist_keywords: string;
-  reward_min_shares_cap: number;
 }
 
 export type MMSportQuoteSizeMode = "multiple" | "depth_ratio";
@@ -535,26 +501,14 @@ export interface PremarketTimeframeMultipliers {
   d1: number;
 }
 
-export interface EVCurveTimeframeMultipliers {
-  m15: number;
-  h1: number;
-  h4: number;
-  d1: number;
-}
-
 export interface SizePolicySettings {
   symbol_multipliers: SharedSymbolMultipliers;
   premarket_timeframe_multipliers: PremarketTimeframeMultipliers;
-  evcurve_timeframe_multipliers: EVCurveTimeframeMultipliers;
 }
 
 export interface StrategySettings {
   premarket: PremarketSettings;
-  endgame: EndgameSettings;
-  evcurve: EVCurveSettings;
-  session_band: SessionBandSettings;
   evsnipe: EVSnipeSettings;
-  mm_rewards: MMRewardsSettings;
   mm_sport: MMSportSettings;
 }
 
@@ -568,29 +522,18 @@ export interface BotConfig {
   symbols: string[];
   strategies: {
     premarket: boolean;
-    endgame: boolean;
-    evcurve: boolean;
-    session_band: boolean;
     evsnipe: boolean;
-    mm_rewards: boolean;
     mm_sport: boolean;
   };
   sizing: {
     premarket: number;
-    endgame: number;
-    evcurve: number;
-    session_band: number;
     evsnipe_per_hit: number;
   };
   caps: {
     premarket: number;
-    endgame: number;
-    evcurve: number;
-    session_band: number;
     evsnipe: number;
   };
   mm_tuning: {
-    rewards_min_share_multiple: number;
     sport_quote_size_multiplier: number;
     nonsport_quote_size_multiplier: number;
   };

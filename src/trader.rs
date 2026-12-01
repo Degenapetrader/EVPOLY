@@ -13195,8 +13195,22 @@ impl Trader {
         if normalized.is_empty() {
             return Err(anyhow!("condition_id is required"));
         }
+        let left_to_auto_redemption = || {
+            json!({
+                "submitted": false,
+                "condition_id": normalized,
+                "reason": "v2_left_to_polymarket_auto_redemption"
+            })
+        };
+        if crate::api::PolymarketApi::skip_v2_redeem_target(normalized, &[]) {
+            return Ok(left_to_auto_redemption());
+        }
 
         let market = self.api.get_market(normalized).await?;
+        // Also every outcome token of the market just read, before any balance read.
+        if crate::api::PolymarketApi::skip_v2_market(normalized, &market) {
+            return Ok(left_to_auto_redemption());
+        }
         if market.tokens.len() < 2 {
             return Err(anyhow!(
                 "condition {} has insufficient token outcomes for merge",
@@ -13680,6 +13694,11 @@ impl Trader {
             .map(|row| row.condition_id.clone())
             .collect();
         if !api_redeemable_positions.is_empty() {
+            // V2 conditions (any V2 id among their rows) are left to Polymarket's AutoRedeemer.
+            // Marked processed up front so no pass below submits them; they take no slot.
+            let v2_conditions =
+                crate::api::PolymarketApi::v2_redeem_conditions(&api_redeemable_positions);
+            processed_conditions.extend(v2_conditions.iter().cloned());
             let mut redeemable_by_condition: HashMap<String, (String, f64)> = HashMap::new();
             for row in api_redeemable_positions {
                 let entry = redeemable_by_condition
@@ -13690,6 +13709,9 @@ impl Trader {
             let mut api_direct_queue: Vec<(String, String, f64)> = Vec::new();
             for (condition_id, (token_id, redeemable_shares)) in redeemable_by_condition {
                 if !condition_id.is_empty() {
+                    if v2_conditions.contains(&condition_id) {
+                        continue;
+                    }
                     if !processed_conditions.insert(condition_id.clone()) {
                         skipped_duplicate_conditions =
                             skipped_duplicate_conditions.saturating_add(1);
@@ -13836,6 +13858,12 @@ impl Trader {
                 continue; // Market hasn't closed yet
             }
 
+            // Polymarket's AutoRedeemer collects V2 positions shortly after resolution, and a
+            // zero balance on a V2 token says nothing about the result. V2 trades are therefore
+            // never closed by the zero-balance shortcut below; they settle on the market result.
+            let is_v2_position =
+                crate::api::PolymarketApi::is_v2_position_token_id(trade.token_id.as_str());
+
             // API-first guard: if live wallet balance is already zero, skip market/result checks and
             // clear this pending row as already redeemed/not held.
             let live_balance_shares = match self
@@ -13855,7 +13883,7 @@ impl Trader {
                     continue;
                 }
             };
-            if live_balance_shares <= Self::redemption_balance_epsilon_shares() {
+            if !is_v2_position && live_balance_shares <= Self::redemption_balance_epsilon_shares() {
                 self.update_redemption_tracking_state(
                     &trade,
                     "already_redeemed",
@@ -14093,10 +14121,12 @@ impl Trader {
                 let redeemable_live_api =
                     api_redeemable_condition_ids.contains(&trade.condition_id);
                 // Redeem only when token is a winner AND wallet API reports it redeemable.
-                let should_redeem = !self.simulation_mode && token_winner && redeemable_live_api;
+                // V2 winnings are collected by Polymarket's AutoRedeemer, never by the bot.
+                let should_redeem =
+                    !self.simulation_mode && token_winner && redeemable_live_api && !is_v2_position;
 
                 if !should_redeem {
-                    if token_winner && !redeemable_live_api {
+                    if token_winner && !redeemable_live_api && !is_v2_position {
                         self.update_redemption_tracking_state(
                             &trade,
                             "pending",
@@ -14111,7 +14141,11 @@ impl Trader {
                         "not_required",
                         None,
                         Some(total_value),
-                        Some("losing_token_no_claim_required"),
+                        Some(if is_v2_position && token_winner {
+                            "v2_winner_polymarket_auto_redeem"
+                        } else {
+                            "losing_token_no_claim_required"
+                        }),
                     );
                     let mut pending = self.pending_trades.lock().await;
                     if let Some(t) = pending.get_mut(key.as_str()) {
@@ -15529,6 +15563,14 @@ impl Trader {
         let mut candidates: Vec<MergeCandidate> = Vec::new();
         for (condition_id, token_ids) in condition_tokens {
             if token_ids.len() < 2 {
+                continue;
+            }
+            // V2 (by the condition or ANY collected token) is left to Polymarket
+            // auto-redemption: skipped before any read or slot.
+            if crate::api::PolymarketApi::skip_v2_redeem_target(
+                condition_id.as_str(),
+                &token_ids.iter().map(String::as_str).collect::<Vec<_>>(),
+            ) {
                 continue;
             }
             let mut sorted_ids: Vec<String> = token_ids.into_iter().collect();

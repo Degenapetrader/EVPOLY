@@ -8,6 +8,10 @@ use std::sync::OnceLock;
 use crate::MmSportMarket;
 
 const DATA_API_BASE_URL: &str = "https://data-api.polymarket.com";
+/// Data API v1 retired on 2 Nov 2026 (HTTP 410); v2 reads send this user agent.
+const DATA_API_USER_AGENT: &str = "api-client/1.0";
+const HOLDER_SNAPSHOT_PAGE_SIZE: usize = 1_000;
+const HOLDER_SNAPSHOT_PAGE_LIMIT: usize = 2;
 pub const HOLDER_SNAPSHOT_REFRESH_MS: i64 = 10 * 60 * 1_000;
 pub const HOLDER_SNAPSHOT_RETRY_MS: i64 = 60 * 1_000;
 pub const WALLET_PROFILE_REFRESH_MS: i64 = 12 * 60 * 60 * 1_000;
@@ -112,56 +116,75 @@ pub struct MarketRiskSnapshot {
     pub down: SideRiskAdjustment,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Default)]
 struct MarketPositionsByToken {
-    #[serde(default)]
     token: String,
-    #[serde(default)]
     positions: Vec<MarketPositionEntry>,
 }
 
+/// One `/v2/positions?condition=` row (snake_case; v1 camelCase names kept as aliases).
 #[derive(Debug, Clone, Deserialize, Default)]
 struct MarketPositionEntry {
-    #[serde(rename = "proxyWallet", default)]
+    #[serde(rename = "proxy_wallet", alias = "proxyWallet", default)]
     proxy_wallet: String,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(rename = "current_size", alias = "size", default)]
     size: f64,
     #[serde(default)]
     outcome: Option<String>,
-    #[serde(rename = "outcomeIndex", default)]
+    #[serde(rename = "outcome_index", alias = "outcomeIndex", default)]
     outcome_index: Option<i64>,
+    #[serde(rename = "token_id", alias = "asset", default)]
+    token_id: String,
 }
 
+/// One `/v2/trades` row.
 #[derive(Debug, Clone, Deserialize, Default)]
 struct DataTradeEntry {
     #[serde(default)]
     side: String,
-    #[serde(rename = "conditionId", default)]
+    #[serde(rename = "condition_id", alias = "conditionId", default)]
     condition_id: String,
     #[serde(default)]
     timestamp: i64,
     #[serde(default)]
     slug: Option<String>,
-    #[serde(rename = "eventSlug", default)]
+    #[serde(rename = "event_slug", alias = "eventSlug", default)]
     event_slug: Option<String>,
-    #[serde(rename = "outcomeIndex", default)]
+    #[serde(rename = "outcome_index", alias = "outcomeIndex", default)]
     outcome_index: Option<i64>,
 }
 
+/// One `/v2/positions?status=CLOSED` row; `last_event_at` is the close time.
 #[derive(Debug, Clone, Deserialize, Default)]
 struct ClosedPositionEntry {
-    #[serde(rename = "conditionId", default)]
+    #[serde(rename = "condition_id", alias = "conditionId", default)]
     condition_id: String,
     #[serde(default)]
     slug: Option<String>,
-    #[serde(rename = "eventSlug", default)]
+    #[serde(rename = "event_slug", alias = "eventSlug", default)]
     event_slug: Option<String>,
-    #[serde(rename = "endDate", default)]
+    #[serde(rename = "end_date", alias = "endDate", default)]
     end_date: Option<String>,
-    #[serde(default)]
+    #[serde(rename = "last_event_at", alias = "timestamp", default)]
     timestamp: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct DataApiV2Page<T> {
+    #[serde(default = "Option::default")]
+    data: Option<Vec<T>>,
+    #[serde(default)]
+    pagination: Option<DataApiV2Pagination>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DataApiV2Pagination {
+    #[serde(default)]
+    has_more: Option<bool>,
+    #[serde(default)]
+    next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -187,14 +210,34 @@ fn data_api_http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(reqwest::Client::new)
 }
 
-async fn fetch_json<T>(path: &str, params: &[(&str, String)]) -> Result<T>
+/// Rows and next cursor (None on the last page) of one Data API v2 page.
+fn parse_data_api_v2_page<T>(path: &str, body: &str) -> Result<(Vec<T>, Option<String>)>
 where
-    T: DeserializeOwned + Default,
+    T: DeserializeOwned,
+{
+    let page = serde_json::from_str::<DataApiV2Page<T>>(body)
+        .with_context(|| format!("holder intel failed to parse {}", path))?;
+    let pagination = page.pagination.unwrap_or_default();
+    let next = pagination
+        .next_cursor
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .filter(|_| pagination.has_more != Some(false));
+    Ok((page.data.unwrap_or_default(), next))
+}
+
+async fn fetch_data_api_v2_page<T>(
+    path: &str,
+    params: &[(&str, String)],
+) -> Result<(Vec<T>, Option<String>)>
+where
+    T: DeserializeOwned,
 {
     let url = format!("{}{}", DATA_API_BASE_URL, path);
     let client = data_api_http_client();
     let response = client
         .get(url.as_str())
+        .header(reqwest::header::USER_AGENT, DATA_API_USER_AGENT)
         .query(params)
         .send()
         .await
@@ -202,7 +245,7 @@ where
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     if status == StatusCode::NOT_FOUND {
-        return Ok(T::default());
+        return Ok((Vec::new(), None));
     }
     if !status.is_success() {
         anyhow::bail!(
@@ -212,8 +255,29 @@ where
             body.chars().take(240).collect::<String>()
         );
     }
-    serde_json::from_str::<T>(body.as_str())
-        .with_context(|| format!("holder intel failed to parse {}", path))
+    parse_data_api_v2_page(path, body.as_str())
+}
+
+/// Groups flat `/v2/positions?condition=` rows by outcome token, keeping response order.
+fn group_market_positions_by_token(rows: Vec<MarketPositionEntry>) -> Vec<MarketPositionsByToken> {
+    let mut groups: Vec<MarketPositionsByToken> = Vec::new();
+    for row in rows {
+        let token = row.token_id.trim().to_string();
+        if token.is_empty() {
+            continue;
+        }
+        match groups
+            .iter_mut()
+            .find(|group| group.token.eq_ignore_ascii_case(token.as_str()))
+        {
+            Some(group) => group.positions.push(row),
+            None => groups.push(MarketPositionsByToken {
+                token,
+                positions: vec![row],
+            }),
+        }
+    }
+    groups
 }
 
 pub fn sport_key_from_slug(slug: &str) -> String {
@@ -302,16 +366,30 @@ pub async fn fetch_holder_snapshot_for_market(
     market: &MmSportMarket,
     now_ms: i64,
 ) -> Result<Option<MarketHolderSnapshot>> {
-    let params = vec![
-        ("market", market.condition_id.clone()),
-        ("status", "OPEN".to_string()),
-        ("sortBy", "TOKENS".to_string()),
-        ("sortDirection", "DESC".to_string()),
-        ("limit", "500".to_string()),
-        ("offset", "0".to_string()),
-    ];
-    let groups: Vec<MarketPositionsByToken> =
-        fetch_json("/v1/market-positions", params.as_slice()).await?;
+    // Data API v2 (`/v1/market-positions` retired): market-anchored `/v2/positions` rows.
+    let mut rows: Vec<MarketPositionEntry> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..HOLDER_SNAPSHOT_PAGE_LIMIT {
+        let mut params = vec![
+            ("condition", market.condition_id.clone()),
+            ("status", "OPEN".to_string()),
+            ("sort_by", "TOKENS".to_string()),
+            ("sort_direction", "DESC".to_string()),
+        ];
+        match cursor.take() {
+            Some(next) => params.push(("cursor", next)),
+            None => params.push(("limit", HOLDER_SNAPSHOT_PAGE_SIZE.to_string())),
+        }
+        let (page, next) =
+            fetch_data_api_v2_page::<MarketPositionEntry>("/v2/positions", params.as_slice())
+                .await?;
+        rows.extend(page);
+        match next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    let groups = group_market_positions_by_token(rows);
     if groups.is_empty() {
         return Ok(None);
     }
@@ -387,15 +465,18 @@ async fn fetch_wallet_trades(wallet_address: &str) -> Result<Vec<DataTradeEntry>
     let mut out = Vec::new();
     let now_ms = Utc::now().timestamp_millis();
     let cutoff_ms = now_ms.saturating_sub(30 * 24 * 60 * 60 * 1_000);
-    for page in 0..PROFILE_PAGE_LIMIT {
-        let offset = page * PROFILE_PAGE_SIZE;
-        let params = vec![
+    let mut cursor: Option<String> = None;
+    for _ in 0..PROFILE_PAGE_LIMIT {
+        let mut params = vec![
             ("user", wallet_address.to_string()),
-            ("limit", PROFILE_PAGE_SIZE.to_string()),
-            ("offset", offset.to_string()),
-            ("takerOnly", "false".to_string()),
+            ("taker_only", "false".to_string()),
         ];
-        let batch: Vec<DataTradeEntry> = fetch_json("/trades", params.as_slice()).await?;
+        match cursor.take() {
+            Some(next) => params.push(("cursor", next)),
+            None => params.push(("limit", PROFILE_PAGE_SIZE.to_string())),
+        }
+        let (batch, next) =
+            fetch_data_api_v2_page::<DataTradeEntry>("/v2/trades", params.as_slice()).await?;
         if batch.is_empty() {
             break;
         }
@@ -408,8 +489,12 @@ async fn fetch_wallet_trades(wallet_address: &str) -> Result<Vec<DataTradeEntry>
             }
             out.push(row);
         }
-        if batch.len() < PROFILE_PAGE_SIZE || reached_cutoff {
+        if reached_cutoff {
             break;
+        }
+        match next {
+            Some(next) => cursor = Some(next),
+            None => break,
         }
     }
     Ok(out)
@@ -419,15 +504,22 @@ async fn fetch_wallet_closed_positions(wallet_address: &str) -> Result<Vec<Close
     let mut out = Vec::new();
     let now_ms = Utc::now().timestamp_millis();
     let cutoff_ms = now_ms.saturating_sub(30 * 24 * 60 * 60 * 1_000);
-    for page in 0..PROFILE_PAGE_LIMIT {
-        let offset = page * PROFILE_PAGE_SIZE;
-        let params = vec![
+    let mut cursor: Option<String> = None;
+    for _ in 0..PROFILE_PAGE_LIMIT {
+        // Newest close first, so the 30-day cutoff below can stop the walk.
+        let mut params = vec![
             ("user", wallet_address.to_string()),
-            ("limit", PROFILE_PAGE_SIZE.to_string()),
-            ("offset", offset.to_string()),
+            ("status", "CLOSED".to_string()),
+            ("sort_by", "TIMESTAMP".to_string()),
+            ("sort_direction", "DESC".to_string()),
         ];
-        let batch: Vec<ClosedPositionEntry> =
-            fetch_json("/closed-positions", params.as_slice()).await?;
+        match cursor.take() {
+            Some(next) => params.push(("cursor", next)),
+            None => params.push(("limit", PROFILE_PAGE_SIZE.to_string())),
+        }
+        let (batch, next) =
+            fetch_data_api_v2_page::<ClosedPositionEntry>("/v2/positions", params.as_slice())
+                .await?;
         if batch.is_empty() {
             break;
         }
@@ -440,8 +532,12 @@ async fn fetch_wallet_closed_positions(wallet_address: &str) -> Result<Vec<Close
             }
             out.push(row);
         }
-        if batch.len() < PROFILE_PAGE_SIZE || reached_cutoff {
+        if reached_cutoff {
             break;
+        }
+        match next {
+            Some(next) => cursor = Some(next),
+            None => break,
         }
     }
     Ok(out)
@@ -456,8 +552,15 @@ fn closed_position_offset_hours(row: &ClosedPositionEntry) -> Option<f64> {
     if end_iso.is_empty() {
         return None;
     }
-    let end_dt = DateTime::parse_from_rfc3339(end_iso).ok()?;
-    let end_ts_ms = end_dt.with_timezone(&Utc).timestamp_millis();
+    // v2 `end_date` is a plain date (e.g. 2026-07-15); read it as 00:00 UTC.
+    let end_ts_ms = match DateTime::parse_from_rfc3339(end_iso) {
+        Ok(end_dt) => end_dt.with_timezone(&Utc).timestamp_millis(),
+        Err(_) => chrono::NaiveDate::parse_from_str(end_iso, "%Y-%m-%d")
+            .ok()?
+            .and_hms_opt(0, 0, 0)?
+            .and_utc()
+            .timestamp_millis(),
+    };
     Some((end_ts_ms.saturating_sub(close_ts_ms) as f64) / 3_600_000.0)
 }
 
@@ -880,6 +983,39 @@ mod tests {
             up_token_id: "up".to_string(),
             down_token_id: "down".to_string(),
         }
+    }
+
+    #[test]
+    fn data_api_v2_rows_parse_and_group_by_token() {
+        let body = r#"{"data":[
+            {"proxy_wallet":"0xaaa","token_id":"up","current_size":120.5,"outcome":"Up","outcome_index":0,"name":"a"},
+            {"proxy_wallet":"0xbbb","token_id":"down","current_size":80.0,"outcome":"Down","outcome_index":1},
+            {"proxy_wallet":"0xccc","token_id":"up","current_size":10.0,"outcome":"Up","outcome_index":0}
+        ],"pagination":{"limit":1000,"offset":0,"has_more":true,"next_cursor":"abc"}}"#;
+        let (rows, next) =
+            parse_data_api_v2_page::<MarketPositionEntry>("/v2/positions", body).unwrap();
+        assert_eq!(next.as_deref(), Some("abc"));
+        let groups = group_market_positions_by_token(rows);
+        assert_eq!(groups.len(), 2);
+        let up = side_entries_for_token(groups.as_slice(), "up").unwrap();
+        assert_eq!(up.len(), 2);
+        assert_eq!(up[0].proxy_wallet, "0xaaa");
+        assert_eq!(up[0].size, 120.5);
+        assert_eq!(up[0].outcome_index, Some(0));
+
+        let last = r#"{"data":[{"condition_id":"0xc","event_slug":"nba-x","end_date":"2026-07-15","last_event_at":1783567027}],"pagination":{"has_more":false,"next_cursor":null}}"#;
+        let (closed, next) =
+            parse_data_api_v2_page::<ClosedPositionEntry>("/v2/positions", last).unwrap();
+        assert!(next.is_none());
+        assert_eq!(closed[0].timestamp, 1_783_567_027);
+        assert_eq!(closed[0].condition_id, "0xc");
+        let hours = closed_position_offset_hours(&closed[0]).unwrap();
+        assert!(hours > 0.0, "{hours}");
+
+        let missing = r#"{"data":null,"pagination":{"has_more":false,"next_cursor":null}}"#;
+        let (trades, next) =
+            parse_data_api_v2_page::<DataTradeEntry>("/v2/trades", missing).unwrap();
+        assert!(trades.is_empty() && next.is_none());
     }
 
     #[test]

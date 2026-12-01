@@ -3,13 +3,11 @@ use crate::api::{
     PolymarketApi, RedeemConditionRequest,
 };
 use crate::config::TradingConfig;
-use crate::detector::{BuyOpportunity, PriceDetector, TokenType};
+use crate::detector::{BuyOpportunity, TokenType};
 use crate::entry_idempotency::{classify_entry_error, ExecutionErrorClass};
 use crate::event_log::log_event;
 use crate::models::*;
-use crate::signal_state::SharedSignalState;
 use crate::simulation::SimulationTracker;
-use crate::strategy::STRATEGY_ID_EVCURVE_V1;
 use crate::tracking_db::{
     MmWalletInventoryRow, PendingOrderRecord, TrackingDb, TradeEventRecord,
     WalletCashflowEventRecord,
@@ -71,39 +69,6 @@ pub struct EvsnipeOrderIntent {
     pub size_usd: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct EndgameOrderIntent {
-    pub request_id: String,
-    pub strategy_id: String,
-    pub strategy_variant: String,
-    pub symbol: String,
-    pub timeframe: String,
-    pub condition_id: String,
-    pub market_slug: String,
-    pub token_id: String,
-    pub token_type: String,
-    pub direction: String,
-    pub market_open_ts: u64,
-    pub market_close_ts: i64,
-    pub tick_index: u32,
-    pub tau_seconds: u64,
-    pub limit_price: f64,
-    pub tick_size: f64,
-    pub units: f64,
-    pub notional_usd: f64,
-    pub min_order_size_usd: f64,
-    pub fair_probability: f64,
-    pub execution_probability: f64,
-    pub edge_bps_at_vwap: f64,
-    pub score: f64,
-    pub quote_updated_ms: i64,
-    pub quote_source: String,
-    pub best_bid: Option<f64>,
-    pub best_ask: Option<f64>,
-    pub poly_mid_at_intent: Option<f64>,
-    pub decision_ts_ms: i64,
-}
-
 #[derive(Debug, Clone, Default)]
 struct EntryAckEmptyOrderIdLogWindow {
     window_start_ms: i64,
@@ -155,9 +120,7 @@ pub struct Trader {
     total_profit: Arc<Mutex<f64>>,
     trades_executed: Arc<Mutex<u64>>,
     pending_trades: Arc<Mutex<HashMap<String, PendingTrade>>>, // Key: period_timestamp
-    detector: Option<Arc<PriceDetector>>, // Optional detector reference for cycle tracking
-    signal_state: Option<SharedSignalState>, // Optional real-time signal state for fast exit overrides
-    tracking_db: Option<Arc<TrackingDb>>,    // Optional SQLite tracker
+    tracking_db: Option<Arc<TrackingDb>>,                      // Optional SQLite tracker
     simulation_tracker: Option<Arc<SimulationTracker>>, // Simulation tracker for PnL and position tracking
     market_constraints_cache: Arc<Mutex<HashMap<String, MarketConstraintCacheEntry>>>,
     batch_place_tx: Option<tokio::sync::mpsc::Sender<BatchPlaceRequest>>,
@@ -323,8 +286,6 @@ impl Trader {
         api: Arc<PolymarketApi>,
         config: TradingConfig,
         simulation_mode: bool,
-        detector: Option<Arc<PriceDetector>>,
-        signal_state: Option<SharedSignalState>,
         tracking_db: Option<Arc<TrackingDb>>,
     ) -> Result<Self> {
         let pending_trades = Arc::new(Mutex::new(HashMap::new()));
@@ -535,8 +496,6 @@ impl Trader {
             total_profit: Arc::new(Mutex::new(0.0)),
             trades_executed: Arc::new(Mutex::new(0)),
             pending_trades,
-            detector,
-            signal_state,
             tracking_db,
             simulation_tracker,
             market_constraints_cache,
@@ -1790,30 +1749,6 @@ impl Trader {
         ))
     }
 
-    fn endgame_cancel_after_ms() -> u64 {
-        std::env::var("EVPOLY_ENDGAME_CANCEL_AFTER_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(5_000)
-            .clamp(500, 60_000)
-    }
-
-    fn evcurve_cancel_after_ms() -> u64 {
-        std::env::var("EVPOLY_EVCURVE_CANCEL_AFTER_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(10_000)
-            .clamp(500, 120_000)
-    }
-
-    fn endgame_order_cancel_due(
-        trade: &PendingTrade,
-        now: std::time::Instant,
-        cancel_after_ms: u64,
-    ) -> bool {
-        now.duration_since(trade.timestamp).as_millis() >= u128::from(cancel_after_ms)
-    }
-
     fn round_price_to_tick(price: f64, tick: f64) -> f64 {
         if tick <= 0.0 {
             return price;
@@ -2399,11 +2334,6 @@ impl Trader {
             normalized_strategy_id.as_str(),
         ))
         .await
-    }
-
-    pub async fn reconcile_evcurve_pending_orders_ws_fallback(&self) -> Result<()> {
-        self.reconcile_active_pending_orders_for_strategy(STRATEGY_ID_EVCURVE_V1)
-            .await
     }
 
     async fn reconcile_active_pending_orders_with_exchange_filtered(
@@ -3148,65 +3078,9 @@ impl Trader {
             .await
     }
 
-    async fn cancel_expired_endgame_orders(&self) -> Result<()> {
-        if self.simulation_mode {
-            return Ok(());
-        }
-
-        let now = std::time::Instant::now();
-        let endgame_cancel_after_ms = Self::endgame_cancel_after_ms();
-        let evcurve_cancel_after_ms = Self::evcurve_cancel_after_ms();
-
-        let cancel_candidates: Vec<(String, String)> = {
-            let pending = self.pending_trades.lock().await;
-            pending
-                .iter()
-                .filter(|(key, trade)| {
-                    let mode = EntryExecutionMode::parse(trade.entry_mode.as_str());
-                    (mode.is_endgame() && key.contains("_endgame_"))
-                        || (mode == EntryExecutionMode::Evcurve && key.contains("_evcurve_"))
-                })
-                .filter(|(_, trade)| {
-                    !trade.sold
-                        && !trade.buy_order_confirmed
-                        && !trade.redemption_abandoned
-                        && trade.order_id.as_ref().is_some()
-                })
-                .filter_map(|(key, trade)| {
-                    let order_id = trade.order_id.as_ref()?;
-                    let mode = EntryExecutionMode::parse(trade.entry_mode.as_str());
-                    let cancel_after_ms = if mode == EntryExecutionMode::Evcurve {
-                        evcurve_cancel_after_ms
-                    } else {
-                        endgame_cancel_after_ms
-                    };
-                    if Self::endgame_order_cancel_due(trade, now, cancel_after_ms) {
-                        Some((key.clone(), order_id.clone()))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        };
-
-        self.apply_cancel_candidates(cancel_candidates, "endgame_ttl_cancel_reconcile")
-            .await
-    }
-
     pub async fn run_ladder_cancel_maintenance(&self) -> Result<()> {
         self.cancel_retired_strategy_entries().await?;
-        if !Self::env_bool_named("EVPOLY_PARALLEL_CANCEL_MAINTENANCE_ENABLE", true) {
-            self.cancel_expired_ladder_orders().await?;
-            self.cancel_expired_endgame_orders().await?;
-            return Ok(());
-        }
-        let (ladder_res, endgame_res) = tokio::join!(
-            self.cancel_expired_ladder_orders(),
-            self.cancel_expired_endgame_orders(),
-        );
-        ladder_res?;
-        endgame_res?;
-        Ok(())
+        self.cancel_expired_ladder_orders().await
     }
 
     async fn cancel_retired_strategy_entries(&self) -> Result<()> {
@@ -3907,16 +3781,6 @@ impl Trader {
         );
     }
 
-    fn adverse_flow_side(token_type: &TokenType) -> &'static str {
-        match token_type {
-            TokenType::BtcUp | TokenType::EthUp | TokenType::SolanaUp | TokenType::XrpUp => "SELL",
-            TokenType::BtcDown
-            | TokenType::EthDown
-            | TokenType::SolanaDown
-            | TokenType::XrpDown => "BUY",
-        }
-    }
-
     fn theta_force_flat_window(theta_pressure: f64) -> u64 {
         if theta_pressure >= 0.95 {
             120
@@ -4045,58 +3909,6 @@ impl Trader {
         Ok(f64::try_from(balance_decimal).unwrap_or(0.0).max(0.0))
     }
 
-    async fn reaction_exit_reason(&self, trade: &PendingTrade) -> Option<String> {
-        let state = self.signal_state.as_ref()?;
-        let guard = state.read().await;
-        let adverse_side = Self::adverse_flow_side(&trade.token_type);
-        let now_ms = chrono::Utc::now().timestamp_millis();
-
-        let mut fast_hits = 0_u32;
-        let mut confirm_hits = 0_u32;
-        let mut max_whale = 0.0_f64;
-        for event in guard.whale_events.iter().rev().take(64) {
-            if event.side != adverse_side {
-                continue;
-            }
-            let age_ms = now_ms - event.timestamp_ms;
-            if age_ms < 0 || age_ms > 10_000 {
-                continue;
-            }
-            confirm_hits += 1;
-            if age_ms <= 3_000 {
-                fast_hits += 1;
-            }
-            max_whale = max_whale.max(event.notional_usd);
-        }
-
-        let mut max_z = 0.0_f64;
-        for event in guard.abnormal_events.iter().rev().take(64) {
-            if event.side != adverse_side {
-                continue;
-            }
-            let age_ms = now_ms - event.timestamp_ms;
-            if age_ms < 0 || age_ms > 10_000 {
-                continue;
-            }
-            confirm_hits += 1;
-            if age_ms <= 3_000 {
-                fast_hits += 1;
-            }
-            max_z = max_z.max(event.max_abs_z);
-        }
-
-        if max_whale >= 1_500_000.0 && fast_hits >= 1 {
-            return Some(format!("adverse whale flow ${:.0} (3s)", max_whale));
-        }
-        if max_z >= 4.0 && confirm_hits >= 2 {
-            return Some(format!(
-                "adverse impulse follow-through (z={:.2}, hits={})",
-                max_z, confirm_hits
-            ));
-        }
-        None
-    }
-
     async fn force_close_trade_now(
         &self,
         key: &str,
@@ -4193,11 +4005,6 @@ impl Trader {
                 }
 
                 trade.sold = true;
-                if let Some(ref detector) = self.detector {
-                    detector
-                        .mark_cycle_completed(trade.token_type.clone())
-                        .await;
-                }
                 let mut pending = self.pending_trades.lock().await;
                 pending.remove(key);
                 true
@@ -5857,696 +5664,6 @@ impl Trader {
         .await
     }
 
-    fn parse_order_response_amount(raw: Option<&str>) -> Option<f64> {
-        raw.and_then(|value| value.trim().parse::<f64>().ok())
-            .filter(|value| value.is_finite() && *value > 0.0)
-    }
-
-    fn infer_endgame_fak_buy_fill(
-        response: &crate::models::OrderResponse,
-        requested_units: f64,
-        requested_notional: f64,
-        limit_price: f64,
-        tick: f64,
-    ) -> Option<(f64, f64, f64, &'static str)> {
-        let making = Self::parse_order_response_amount(response.making_amount.as_deref())?;
-        let taking = Self::parse_order_response_amount(response.taking_amount.as_deref())?;
-        let max_requested_units = requested_units.max(0.0) * 1.0001 + 1e-6;
-        let max_notional = requested_notional.max(0.0) * 1.05 + 1e-6;
-        let min_price = tick.max(0.000_001) * 0.5;
-        let max_price = limit_price.max(tick) + tick.max(0.000_001) * 2.0 + 1e-9;
-        let max_units_by_notional = if min_price > 0.0 {
-            max_notional / min_price + 1e-6
-        } else {
-            f64::INFINITY
-        };
-
-        let candidates = [
-            (taking, making, "making_usdc_taking_shares"),
-            (making, taking, "making_shares_taking_usdc"),
-        ];
-        candidates
-            .into_iter()
-            .find_map(|(shares, notional, source)| {
-                if !shares.is_finite()
-                    || !notional.is_finite()
-                    || shares <= 0.0
-                    || notional <= 0.0
-                    || shares > max_requested_units
-                    || shares > max_units_by_notional
-                    || notional > max_notional
-                {
-                    return None;
-                }
-                let price = notional / shares;
-                (price.is_finite() && price >= min_price && price <= max_price)
-                    .then_some((shares, notional, price, source))
-            })
-    }
-
-    pub async fn execute_endgame_buy_fast(
-        &self,
-        opportunity: &BuyOpportunity,
-        intent: &EndgameOrderIntent,
-        source_timeframe: Option<&str>,
-        request_id: Option<&str>,
-    ) -> Result<f64> {
-        let strategy_id = if intent.strategy_id.trim().is_empty() {
-            crate::strategy::STRATEGY_ID_ENDGAME_SWEEP_V1
-        } else {
-            intent.strategy_id.trim()
-        };
-        crate::strategy::ensure_strategy_entry_enabled(&strategy_id)?;
-        let entry_mode = EntryExecutionMode::Endgame;
-        let source_timeframe = Self::normalize_timeframe_label(source_timeframe);
-        let request_id = request_id
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| Some(intent.request_id.clone()));
-
-        let expected_direction = if matches!(
-            &opportunity.token_type,
-            TokenType::BtcUp | TokenType::EthUp | TokenType::SolanaUp | TokenType::XrpUp
-        ) {
-            "UP"
-        } else {
-            "DOWN"
-        };
-        let context_ok = intent.token_id.trim() == opportunity.token_id.trim()
-            && intent
-                .condition_id
-                .trim()
-                .eq_ignore_ascii_case(opportunity.condition_id.trim())
-            && intent.market_open_ts == opportunity.period_timestamp
-            && intent
-                .direction
-                .trim()
-                .eq_ignore_ascii_case(expected_direction);
-        if !context_ok {
-            let reason = format!(
-                "endgame_context_identity_mismatch: intent_token={} opportunity_token={} intent_condition={} opportunity_condition={} intent_period={} opportunity_period={} intent_direction={} expected_direction={}",
-                intent.token_id,
-                opportunity.token_id,
-                intent.condition_id,
-                opportunity.condition_id,
-                intent.market_open_ts,
-                opportunity.period_timestamp,
-                intent.direction,
-                expected_direction
-            );
-            self.record_entry_precheck_failure(
-                strategy_id,
-                source_timeframe.as_str(),
-                entry_mode,
-                opportunity,
-                Some(intent.limit_price),
-                None,
-                None,
-                reason.clone(),
-            );
-            return Err(anyhow!(reason));
-        }
-
-        if Self::env_bool_named("EVPOLY_ENDGAME_REQUIRE_PREWARMED_METADATA", true)
-            && !self
-                .api
-                .has_prewarmed_token_metadata(opportunity.token_id.as_str())
-                .await
-        {
-            let hot_prewarm_timeout_ms =
-                std::env::var("EVPOLY_ENDGAME_HOT_METADATA_PREWARM_TIMEOUT_MS")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .unwrap_or(750)
-                    .clamp(50, 5_000);
-            let api_for_hot_prewarm = self.api.clone();
-            let token_id_for_hot_prewarm = opportunity.token_id.clone();
-            let (hot_prewarm_tx, hot_prewarm_rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                let result = api_for_hot_prewarm
-                    .prewarm_token_metadata(token_id_for_hot_prewarm.as_str())
-                    .await;
-                let _ = hot_prewarm_tx.send(result);
-            });
-            let hot_prewarm_result = tokio::time::timeout(
-                tokio::time::Duration::from_millis(hot_prewarm_timeout_ms),
-                hot_prewarm_rx,
-            )
-            .await;
-            match hot_prewarm_result {
-                Ok(Ok(Ok(cache_hit))) => {
-                    log_event(
-                        "endgame_metadata_hot_prewarm_ready",
-                        json!({
-                            "strategy_id": strategy_id,
-                            "request_id": request_id.as_deref(),
-                            "timeframe": source_timeframe.as_str(),
-                            "period_timestamp": opportunity.period_timestamp,
-                            "condition_id": opportunity.condition_id.as_str(),
-                            "token_id": opportunity.token_id.as_str(),
-                            "timeout_ms": hot_prewarm_timeout_ms,
-                            "cache_hit": cache_hit
-                        }),
-                    );
-                }
-                Ok(Ok(Err(error))) => {
-                    let reason = "endgame_metadata_not_prewarmed".to_string();
-                    log_event(
-                        "endgame_metadata_hot_prewarm_failed",
-                        json!({
-                            "strategy_id": strategy_id,
-                            "request_id": request_id.as_deref(),
-                            "timeframe": source_timeframe.as_str(),
-                            "period_timestamp": opportunity.period_timestamp,
-                            "condition_id": opportunity.condition_id.as_str(),
-                            "token_id": opportunity.token_id.as_str(),
-                            "timeout_ms": hot_prewarm_timeout_ms,
-                            "error": error.to_string()
-                        }),
-                    );
-                    self.record_entry_precheck_failure(
-                        strategy_id,
-                        source_timeframe.as_str(),
-                        entry_mode,
-                        opportunity,
-                        Some(intent.limit_price),
-                        None,
-                        None,
-                        reason.clone(),
-                    );
-                    return Err(anyhow!(reason));
-                }
-                Ok(Err(_)) => {
-                    let reason = "endgame_metadata_not_prewarmed".to_string();
-                    log_event(
-                        "endgame_metadata_hot_prewarm_failed",
-                        json!({
-                            "strategy_id": strategy_id,
-                            "request_id": request_id.as_deref(),
-                            "timeframe": source_timeframe.as_str(),
-                            "period_timestamp": opportunity.period_timestamp,
-                            "condition_id": opportunity.condition_id.as_str(),
-                            "token_id": opportunity.token_id.as_str(),
-                            "timeout_ms": hot_prewarm_timeout_ms,
-                            "error": "worker_dropped"
-                        }),
-                    );
-                    self.record_entry_precheck_failure(
-                        strategy_id,
-                        source_timeframe.as_str(),
-                        entry_mode,
-                        opportunity,
-                        Some(intent.limit_price),
-                        None,
-                        None,
-                        reason.clone(),
-                    );
-                    return Err(anyhow!(reason));
-                }
-                Err(_) => {
-                    let reason = "endgame_metadata_not_prewarmed".to_string();
-                    log_event(
-                        "endgame_metadata_hot_prewarm_failed",
-                        json!({
-                            "strategy_id": strategy_id,
-                            "request_id": request_id.as_deref(),
-                            "timeframe": source_timeframe.as_str(),
-                            "period_timestamp": opportunity.period_timestamp,
-                            "condition_id": opportunity.condition_id.as_str(),
-                            "token_id": opportunity.token_id.as_str(),
-                            "timeout_ms": hot_prewarm_timeout_ms,
-                            "error": "timeout"
-                        }),
-                    );
-                    self.record_entry_precheck_failure(
-                        strategy_id,
-                        source_timeframe.as_str(),
-                        entry_mode,
-                        opportunity,
-                        Some(intent.limit_price),
-                        None,
-                        None,
-                        reason.clone(),
-                    );
-                    return Err(anyhow!(reason));
-                }
-            }
-        }
-
-        let tick = intent.tick_size.max(0.000_001);
-        let submit_price = Self::round_price_to_tick_down(intent.limit_price, tick)
-            .clamp(tick, intent.limit_price.max(tick));
-        if !submit_price.is_finite() || submit_price <= 0.0 {
-            let reason = format!("endgame_invalid_price: price={:.8}", submit_price);
-            self.record_entry_precheck_failure(
-                strategy_id,
-                source_timeframe.as_str(),
-                entry_mode,
-                opportunity,
-                Some(submit_price),
-                None,
-                None,
-                reason.clone(),
-            );
-            return Err(anyhow!(reason));
-        }
-
-        let units = intent.units;
-        let investment_amount = units.max(0.0) * submit_price.max(0.0);
-        if !units.is_finite() || units <= 0.0 || !investment_amount.is_finite() {
-            let reason = format!(
-                "endgame_invalid_share_units: units={:.8} notional={:.8}",
-                units, investment_amount
-            );
-            self.record_entry_precheck_failure(
-                strategy_id,
-                source_timeframe.as_str(),
-                entry_mode,
-                opportunity,
-                Some(submit_price),
-                Some(units),
-                Some(investment_amount),
-                reason.clone(),
-            );
-            return Err(anyhow!(reason));
-        }
-        if intent.min_order_size_usd.is_finite()
-            && intent.min_order_size_usd > 0.0
-            && investment_amount + 1e-9 < intent.min_order_size_usd
-        {
-            let reason = format!(
-                "endgame_final_size_below_min_order: notional={:.8} min_order_size={:.8}",
-                investment_amount, intent.min_order_size_usd
-            );
-            self.record_entry_precheck_failure(
-                strategy_id,
-                source_timeframe.as_str(),
-                entry_mode,
-                opportunity,
-                Some(submit_price),
-                Some(units),
-                Some(investment_amount),
-                reason.clone(),
-            );
-            return Err(anyhow!(reason));
-        }
-
-        let trade_key = Self::limit_trade_key(
-            entry_mode,
-            opportunity.period_timestamp,
-            &opportunity.token_id,
-            submit_price,
-            source_timeframe.as_str(),
-            strategy_id,
-            request_id.as_deref(),
-        );
-        let provisional_order_id = Self::local_pending_order_id(
-            entry_mode,
-            source_timeframe.as_str(),
-            opportunity.period_timestamp,
-            &opportunity.token_id,
-            trade_key.as_str(),
-        );
-        let post_only_enabled = false;
-        let endgame_order_type = "FAK";
-        let submit_ts_ms = chrono::Utc::now().timestamp_millis();
-        let submit_instant = std::time::Instant::now();
-        let order = OrderRequest {
-            token_id: opportunity.token_id.clone(),
-            side: "BUY".to_string(),
-            size: format!("{:.2}", units),
-            price: format!("{:.*}", Self::tick_decimal_places(tick), submit_price),
-            order_type: endgame_order_type.to_string(),
-            expiration_ts: None,
-            post_only: None,
-        };
-
-        if self.simulation_mode {
-            let trade = PendingTrade {
-                token_id: opportunity.token_id.clone(),
-                condition_id: opportunity.condition_id.clone(),
-                token_type: opportunity.token_type.clone(),
-                investment_amount,
-                units,
-                purchase_price: submit_price,
-                sell_price: submit_price,
-                timestamp: submit_instant,
-                market_timestamp: opportunity.period_timestamp,
-                source_timeframe: source_timeframe.clone(),
-                strategy_id: strategy_id.to_string(),
-                entry_mode: entry_mode.as_str().to_string(),
-                order_id: None,
-                end_timestamp: Some(Self::estimate_end_timestamp(
-                    opportunity.period_timestamp,
-                    source_timeframe.as_str(),
-                )),
-                sold: false,
-                confirmed_balance: None,
-                buy_order_confirmed: false,
-                limit_sell_orders_placed: false,
-                no_sell: true,
-                claim_on_closure: true,
-                sell_attempts: 0,
-                redemption_attempts: 0,
-                redemption_abandoned: false,
-            };
-            let mut pending = self.pending_trades.lock().await;
-            pending.insert(trade_key, trade);
-            return Ok(investment_amount);
-        }
-
-        let submit_timeout_ms = std::env::var("EVPOLY_ENDGAME_SUBMIT_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(2_500)
-            .clamp(100, 30_000);
-        let api_call_started_ms = chrono::Utc::now().timestamp_millis();
-        let place_result = match tokio::time::timeout(
-            tokio::time::Duration::from_millis(submit_timeout_ms),
-            self.api
-                .place_order_with_timing_cached_metadata_only_endgame(&order),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(anyhow!(
-                "endgame_submit_unknown_timeout: timeout_ms={}",
-                submit_timeout_ms
-            )),
-        };
-        match place_result {
-            Ok((response, api_timing)) => {
-                let ack_ts_ms = chrono::Utc::now().timestamp_millis();
-                let tracking_order_id = response
-                    .order_id
-                    .clone()
-                    .unwrap_or_else(|| provisional_order_id.clone());
-                let ack_latency_ms = ack_ts_ms.saturating_sub(submit_ts_ms);
-                let pre_api_ms = api_call_started_ms.saturating_sub(submit_ts_ms);
-                let signed_units = api_timing
-                    .signed_size
-                    .as_deref()
-                    .and_then(|value| value.trim().parse::<f64>().ok())
-                    .filter(|value| value.is_finite() && *value > 0.0)
-                    .unwrap_or(units);
-                let signed_investment_amount = signed_units.max(0.0) * submit_price.max(0.0);
-                let submit_meta = json!({
-                    "phase": "submit",
-                    "order_kind": "endgame_fast_fak_buy",
-                    "order_type": endgame_order_type,
-                    "request_id": request_id.as_deref(),
-                    "quote_source": intent.quote_source.as_str(),
-                    "quote_updated_ms": intent.quote_updated_ms,
-                    "best_bid": intent.best_bid,
-                    "best_ask": intent.best_ask,
-                    "poly_mid_at_intent": intent.poly_mid_at_intent,
-                    "tick_index": intent.tick_index,
-                    "tau_seconds": intent.tau_seconds,
-                    "edge_bps_at_vwap": intent.edge_bps_at_vwap,
-                    "submit_ts_ms": submit_ts_ms,
-                    "pre_api_ms": pre_api_ms,
-                    "token_id": opportunity.token_id.as_str(),
-                    "trade_key": trade_key.as_str(),
-                    "post_only": post_only_enabled,
-                    "submit_timeout_ms": submit_timeout_ms
-                });
-                self.record_trade_event_for_strategy(
-                    Some(strategy_id),
-                    Some(format!(
-                        "entry_submit:{}:{}:{}:{}",
-                        opportunity.period_timestamp,
-                        opportunity.token_id,
-                        request_id.as_deref().unwrap_or("none"),
-                        submit_ts_ms
-                    )),
-                    opportunity.period_timestamp,
-                    Some(source_timeframe.as_str()),
-                    Some(opportunity.condition_id.clone()),
-                    Some(opportunity.token_id.clone()),
-                    Some(opportunity.token_type.display_name().to_string()),
-                    Some("BUY".to_string()),
-                    "ENTRY_SUBMIT",
-                    Some(submit_price),
-                    Some(units),
-                    Some(investment_amount),
-                    None,
-                    Some(submit_meta.to_string()),
-                );
-
-                let ack_meta = json!({
-                    "phase": "ack",
-                    "order_kind": "endgame_fast_fak_buy",
-                    "order_type": endgame_order_type,
-                    "request_id": request_id.as_deref(),
-                    "order_id": tracking_order_id.as_str(),
-                    "status": response.status.as_str(),
-                    "message": response.message.as_deref(),
-                    "ack_ts_ms": ack_ts_ms,
-                    "ack_latency_ms": ack_latency_ms,
-                    "pre_api_ms": pre_api_ms,
-                    "api_total_ms": api_timing.total_api_ms,
-                    "api_get_client_ms": api_timing.get_client_ms,
-                    "api_prewarm_ms": api_timing.prewarm_ms,
-                    "api_prewarm_cache_hit": api_timing.prewarm_cache_hit,
-                    "api_build_order_ms": api_timing.build_order_ms,
-                    "api_sign_ms": api_timing.sign_ms,
-                    "api_post_order_ms": api_timing.post_order_ms,
-                    "api_retry_count": api_timing.retry_count,
-                    "submit_timeout_ms": submit_timeout_ms,
-                    "api_order_type_effective": api_timing.order_type_effective.as_str(),
-                    "api_signed_size": api_timing.signed_size.as_deref(),
-                    "signed_units": signed_units,
-                    "signed_notional_usd": signed_investment_amount,
-                    "making_amount": response.making_amount.as_deref(),
-                    "taking_amount": response.taking_amount.as_deref(),
-                    "trade_ids": response.trade_ids.clone(),
-                    "quote_source": intent.quote_source.as_str()
-                });
-                self.record_trade_event_for_strategy(
-                    Some(strategy_id),
-                    Some(format!(
-                        "entry_ack:{}:{}:{}:{}",
-                        opportunity.period_timestamp,
-                        opportunity.token_id,
-                        request_id.as_deref().unwrap_or("none"),
-                        ack_ts_ms
-                    )),
-                    opportunity.period_timestamp,
-                    Some(source_timeframe.as_str()),
-                    Some(opportunity.condition_id.clone()),
-                    Some(opportunity.token_id.clone()),
-                    Some(opportunity.token_type.display_name().to_string()),
-                    Some("BUY".to_string()),
-                    "ENTRY_ACK",
-                    Some(submit_price),
-                    Some(signed_units),
-                    Some(signed_investment_amount),
-                    None,
-                    Some(ack_meta.to_string()),
-                );
-
-                let Some((filled_units, filled_notional, filled_price, fill_amount_source)) =
-                    Self::infer_endgame_fak_buy_fill(
-                        &response,
-                        signed_units,
-                        signed_investment_amount,
-                        submit_price,
-                        tick,
-                    )
-                else {
-                    self.upsert_pending_order_tracking_for_strategy(
-                        &tracking_order_id,
-                        &trade_key,
-                        &opportunity.token_id,
-                        source_timeframe.as_str(),
-                        entry_mode.as_str(),
-                        Some(strategy_id),
-                        Some(Self::token_family(&opportunity.token_type)),
-                        opportunity.period_timestamp,
-                        submit_price,
-                        0.0,
-                        "BUY",
-                        "CANCELED",
-                        Some(opportunity.condition_id.as_str()),
-                    )?;
-                    log_event(
-                        "endgame_fast_entry_no_fill",
-                        json!({
-                            "strategy_id": strategy_id,
-                            "request_id": request_id.as_deref(),
-                            "timeframe": source_timeframe.as_str(),
-                            "period_timestamp": opportunity.period_timestamp,
-                            "condition_id": opportunity.condition_id.as_str(),
-                            "token_id": opportunity.token_id.as_str(),
-                            "order_id": tracking_order_id.as_str(),
-                            "status": response.status.as_str(),
-                            "requested_price": submit_price,
-                            "requested_units": units,
-                            "requested_notional_usd": investment_amount,
-                            "making_amount": response.making_amount.as_deref(),
-                            "taking_amount": response.taking_amount.as_deref(),
-                            "trade_ids": response.trade_ids.clone(),
-                            "reason": "fak_ack_without_positive_fill"
-                        }),
-                    );
-                    return Err(anyhow!(
-                        "endgame_fak_no_fill: status={} order_id={} making_amount={:?} taking_amount={:?}",
-                        response.status,
-                        tracking_order_id,
-                        response.making_amount,
-                        response.taking_amount
-                    ));
-                };
-
-                let mut pending = self.pending_trades.lock().await;
-                pending.insert(
-                    trade_key.clone(),
-                    PendingTrade {
-                        token_id: opportunity.token_id.clone(),
-                        condition_id: opportunity.condition_id.clone(),
-                        token_type: opportunity.token_type.clone(),
-                        investment_amount: filled_notional,
-                        units: filled_units,
-                        purchase_price: filled_price,
-                        sell_price: filled_price,
-                        timestamp: submit_instant,
-                        market_timestamp: opportunity.period_timestamp,
-                        source_timeframe: source_timeframe.clone(),
-                        strategy_id: strategy_id.to_string(),
-                        entry_mode: entry_mode.as_str().to_string(),
-                        order_id: Some(tracking_order_id.clone()),
-                        end_timestamp: Some(Self::estimate_end_timestamp(
-                            opportunity.period_timestamp,
-                            source_timeframe.as_str(),
-                        )),
-                        sold: false,
-                        confirmed_balance: Some(filled_units),
-                        buy_order_confirmed: true,
-                        limit_sell_orders_placed: false,
-                        no_sell: true,
-                        claim_on_closure: true,
-                        sell_attempts: 0,
-                        redemption_attempts: 0,
-                        redemption_abandoned: false,
-                    },
-                );
-                drop(pending);
-
-                self.upsert_pending_order_tracking_for_strategy(
-                    &tracking_order_id,
-                    &trade_key,
-                    &opportunity.token_id,
-                    source_timeframe.as_str(),
-                    entry_mode.as_str(),
-                    Some(strategy_id),
-                    Some(Self::token_family(&opportunity.token_type)),
-                    opportunity.period_timestamp,
-                    filled_price,
-                    filled_notional,
-                    "BUY",
-                    "FILLED",
-                    Some(opportunity.condition_id.as_str()),
-                )?;
-                self.on_order_filled(FillTransition {
-                    order_id: Some(tracking_order_id.clone()),
-                    trade_key: Some(trade_key.clone()),
-                    strategy_id: Some(strategy_id.to_string()),
-                    period_timestamp: opportunity.period_timestamp,
-                    timeframe: Some(source_timeframe.clone()),
-                    condition_id: Some(opportunity.condition_id.clone()),
-                    token_id: opportunity.token_id.clone(),
-                    token_type: Some(opportunity.token_type.display_name().to_string()),
-                    side: Some("BUY".to_string()),
-                    price: Some(filled_price),
-                    units: Some(filled_units),
-                    notional_usd: Some(filled_notional),
-                    reason: format!(
-                        "endgame_fak_runtime_fill:{}:making_amount={:?}:taking_amount={:?}:source={}",
-                        response.status,
-                        response.making_amount,
-                        response.taking_amount,
-                        fill_amount_source
-                    ),
-                    reconciled: false,
-                });
-                if tracking_order_id != provisional_order_id {
-                    self.upsert_pending_order_tracking_for_strategy(
-                        &provisional_order_id,
-                        &trade_key,
-                        &opportunity.token_id,
-                        source_timeframe.as_str(),
-                        entry_mode.as_str(),
-                        Some(strategy_id),
-                        Some(Self::token_family(&opportunity.token_type)),
-                        opportunity.period_timestamp,
-                        submit_price,
-                        0.0,
-                        "BUY",
-                        "SUPERSEDED",
-                        Some(opportunity.condition_id.as_str()),
-                    )?;
-                }
-
-                log_event(
-                    "endgame_fast_entry_ack",
-                    json!({
-                        "strategy_id": strategy_id,
-                        "request_id": request_id.as_deref(),
-                        "timeframe": source_timeframe.as_str(),
-                        "period_timestamp": opportunity.period_timestamp,
-                        "condition_id": opportunity.condition_id.as_str(),
-                        "token_id": opportunity.token_id.as_str(),
-                        "order_id": tracking_order_id.as_str(),
-                        "requested_price": submit_price,
-                        "requested_units": units,
-                        "requested_notional_usd": investment_amount,
-                        "fill_price": filled_price,
-                        "filled_units": filled_units,
-                        "filled_notional_usd": filled_notional,
-                        "fill_amount_source": fill_amount_source,
-                        "making_amount": response.making_amount.as_deref(),
-                        "taking_amount": response.taking_amount.as_deref(),
-                        "trade_ids": response.trade_ids.clone(),
-                        "ack_latency_ms": ack_latency_ms,
-                        "api_total_ms": api_timing.total_api_ms,
-                        "submit_timeout_ms": submit_timeout_ms
-                    }),
-                );
-                Ok(signed_investment_amount)
-            }
-            Err(error) => {
-                self.record_entry_precheck_failure(
-                    strategy_id,
-                    source_timeframe.as_str(),
-                    entry_mode,
-                    opportunity,
-                    Some(submit_price),
-                    Some(units),
-                    Some(investment_amount),
-                    Self::classify_entry_failure_reason(&error),
-                );
-                log_event(
-                    "endgame_fast_entry_failed",
-                    json!({
-                        "strategy_id": strategy_id,
-                        "request_id": request_id.as_deref(),
-                        "timeframe": source_timeframe.as_str(),
-                        "period_timestamp": opportunity.period_timestamp,
-                        "condition_id": opportunity.condition_id.as_str(),
-                        "token_id": opportunity.token_id.as_str(),
-                        "price": submit_price,
-                        "units": units,
-                        "notional_usd": investment_amount,
-                        "submit_timeout_ms": submit_timeout_ms,
-                        "error": error.to_string()
-                    }),
-                );
-                Err(error)
-            }
-        }
-    }
-
     pub async fn execute_evsnipe_buy_fast(
         &self,
         opportunity: &BuyOpportunity,
@@ -6995,12 +6112,8 @@ impl Trader {
                 normalized == "fak" || normalized.ends_with(":fak") || normalized.contains(":fak:")
             })
             .unwrap_or(false);
-        let strategy_prefers_fak_limit = matches!(
-            strategy_id.as_str(),
-            crate::strategy::STRATEGY_ID_ENDGAME_SWEEP_V1
-                | crate::strategy::STRATEGY_ID_SESSIONBAND_V1
-                | crate::strategy::STRATEGY_ID_EVSNIPE_V1
-        ) || request_force_fak;
+        let strategy_prefers_fak_limit =
+            strategy_id.as_str() == crate::strategy::STRATEGY_ID_EVSNIPE_V1 || request_force_fak;
         let use_fak_limit_entry = strategy_prefers_fak_limit && !options.force_resting_limit;
         let cross_spread_used = opportunity.use_market_order;
         let post_only_default = Self::entry_post_only_enabled_for_strategy(strategy_id.as_str());
@@ -8668,16 +7781,6 @@ impl Trader {
             let theta_pressure = (elapsed as f64 / period_duration as f64).clamp(0.0, 1.0);
             let force_flat_window = Self::theta_force_flat_window(theta_pressure);
 
-            // Second-level fast reaction: impulse/whale adverse flow confirmation -> immediate flatten
-            if let Some(reason) = self.reaction_exit_reason(&trade).await {
-                if self
-                    .force_close_trade_now(&key, &mut trade, current_ask_price, &reason, true)
-                    .await
-                {
-                    continue;
-                }
-            }
-
             if self
                 .maybe_distribution_exit(
                     &key,
@@ -9895,13 +8998,6 @@ impl Trader {
                     // Stop-loss sell fully filled - mark as sold and remove from pending trades.
                     trade.sold = true;
 
-                    // Mark cycle completed for this token type (requires reset before next buy)
-                    if let Some(ref detector) = self.detector {
-                        detector
-                            .mark_cycle_completed(trade.token_type.clone())
-                            .await;
-                    }
-
                     // Remove from HashMap since trade is sold
                     let mut pending = self.pending_trades.lock().await;
                     pending.remove(key.as_str());
@@ -10177,13 +9273,6 @@ impl Trader {
 
                 // Mark as sold and remove from pending trades - execute_sell already logged the order with order ID.
                 trade.sold = true;
-
-                // Mark cycle completed for this token type (requires reset before next buy)
-                if let Some(ref detector) = self.detector {
-                    detector
-                        .mark_cycle_completed(trade.token_type.clone())
-                        .await;
-                }
 
                 // Remove from HashMap since trade is sold
                 let mut pending = self.pending_trades.lock().await;
@@ -10768,8 +9857,6 @@ impl Trader {
             STRATEGY_ID_MANUAL_PREMARKET_TAKER_V1 => {
                 Some("EVPOLY_ENTRY_POST_ONLY_MANUAL_PREMARKET_TAKER")
             }
-            crate::strategy::STRATEGY_ID_ENDGAME_SWEEP_V1 => Some("EVPOLY_ENTRY_POST_ONLY_ENDGAME"),
-            crate::strategy::STRATEGY_ID_EVCURVE_V1 => Some("EVPOLY_ENTRY_POST_ONLY_EVCURVE"),
             crate::strategy::STRATEGY_ID_EVSNIPE_V1 => Some("EVPOLY_ENTRY_POST_ONLY_EVSNIPE"),
             crate::strategy::STRATEGY_ID_MM_SPORT_V1 => Some("EVPOLY_ENTRY_POST_ONLY_MM_SPORT"),
             STRATEGY_ID_MANUAL_CHASE_LIMIT_V1 => Some("EVPOLY_ENTRY_POST_ONLY_MANUAL_CHASE"),
@@ -16366,7 +15453,7 @@ impl Trader {
 mod tests {
     use super::{EntryExecutionMode, MarketOrderConstraints, Trader};
     use crate::detector::TokenType;
-    use crate::models::{OrderResponse, PendingTrade};
+    use crate::models::PendingTrade;
     use crate::tracking_db::MmWalletInventoryRow;
 
     // CLOB GET /markets/<condition> for a closed Protocol V2 market (sol-updown-5m-1796106600,
@@ -16634,74 +15721,6 @@ mod tests {
         );
         assert!(key.ends_with("_endgame_99_5m_endgame_sweep_v1"));
     }
-
-    fn fak_order_response(making_amount: &str, taking_amount: &str) -> OrderResponse {
-        OrderResponse {
-            order_id: Some("order-fill".to_string()),
-            status: "matched".to_string(),
-            message: None,
-            making_amount: Some(making_amount.to_string()),
-            taking_amount: Some(taking_amount.to_string()),
-            trade_ids: vec!["trade-a".to_string()],
-        }
-    }
-
-    #[test]
-    fn endgame_fak_fill_infers_taking_shares_shape() {
-        let response = fak_order_response("25.00", "50.00");
-        let (shares, notional, price, source) =
-            Trader::infer_endgame_fak_buy_fill(&response, 100.0, 55.0, 0.55, 0.01)
-                .expect("FAK fill should be inferred");
-
-        assert_eq!(source, "making_usdc_taking_shares");
-        assert!((shares - 50.0).abs() < 1e-9);
-        assert!((notional - 25.0).abs() < 1e-9);
-        assert!((price - 0.5).abs() < 1e-9);
-    }
-
-    #[test]
-    fn endgame_fak_fill_accepts_inverted_amount_shape() {
-        let response = fak_order_response("50.00", "25.00");
-        let (shares, notional, price, source) =
-            Trader::infer_endgame_fak_buy_fill(&response, 100.0, 55.0, 0.55, 0.01)
-                .expect("FAK fill should be inferred");
-
-        assert_eq!(source, "making_shares_taking_usdc");
-        assert!((shares - 50.0).abs() < 1e-9);
-        assert!((notional - 25.0).abs() < 1e-9);
-        assert!((price - 0.5).abs() < 1e-9);
-    }
-
-    #[test]
-    fn endgame_fak_fill_rejects_more_than_requested_shares() {
-        let response = fak_order_response("5.939998", "7.518985");
-        assert!(Trader::infer_endgame_fak_buy_fill(&response, 6.46, 5.9432, 0.92, 0.01).is_none());
-    }
-
-    #[test]
-    fn endgame_fak_fill_accepts_cheaper_execution_within_requested_shares() {
-        let response = fak_order_response("3.95", "5.00");
-        let (shares, notional, price, source) =
-            Trader::infer_endgame_fak_buy_fill(&response, 6.46, 5.9432, 0.92, 0.01)
-                .expect("cheaper FAK execution within requested_units should be inferred");
-
-        assert_eq!(source, "making_usdc_taking_shares");
-        assert!((shares - 5.0).abs() < 1e-9);
-        assert!((notional - 3.95).abs() < 1e-9);
-        assert!((price - 0.79).abs() < 1e-9);
-    }
-
-    #[test]
-    fn endgame_fak_fill_rejects_zero_or_above_limit_amounts() {
-        let zero = fak_order_response("0", "0");
-        assert!(Trader::infer_endgame_fak_buy_fill(&zero, 100.0, 55.0, 0.55, 0.01).is_none());
-
-        let above_limit = fak_order_response("100.00", "100.00");
-        assert!(
-            Trader::infer_endgame_fak_buy_fill(&above_limit, 100.0, 55.0, 0.55, 0.01).is_none()
-        );
-    }
-
     #[test]
     fn is_exchange_order_id_requires_non_empty_hex() {
         assert!(!Trader::is_exchange_order_id(""));
@@ -17097,25 +16116,6 @@ mod tests {
         assert_eq!(units, 10.0);
         assert_eq!(notional, 5.0);
     }
-
-    #[test]
-    fn endgame_constraints_ignore_reward_share_floor() {
-        let adjusted = Trader::effective_market_order_constraints(
-            crate::strategy::STRATEGY_ID_ENDGAME_SWEEP_V1,
-            EntryExecutionMode::Endgame,
-            Some(MarketOrderConstraints {
-                min_notional_usd: 5.0,
-                min_size_shares: 50.0,
-                tick_size: 0.01,
-            }),
-        )
-        .expect("constraints");
-
-        assert_eq!(adjusted.min_notional_usd, 5.0);
-        assert_eq!(adjusted.min_size_shares, 0.0);
-        assert_eq!(adjusted.tick_size, 0.01);
-    }
-
     #[test]
     fn premarket_ladder_constraints_force_flat_five_dollar_floor() {
         let adjusted = Trader::effective_market_order_constraints(
@@ -17133,41 +16133,6 @@ mod tests {
         assert_eq!(adjusted.min_size_shares, 0.0);
         assert_eq!(adjusted.tick_size, 0.01);
     }
-
-    #[test]
-    fn evcurve_constraints_ignore_reward_share_floor() {
-        let adjusted = Trader::effective_market_order_constraints(
-            crate::strategy::STRATEGY_ID_EVCURVE_V1,
-            EntryExecutionMode::Evcurve,
-            Some(MarketOrderConstraints {
-                min_notional_usd: 5.0,
-                min_size_shares: 50.0,
-                tick_size: 0.01,
-            }),
-        )
-        .expect("constraints");
-
-        assert_eq!(adjusted.min_notional_usd, 5.0);
-        assert_eq!(adjusted.min_size_shares, 0.0);
-    }
-
-    #[test]
-    fn sessionband_constraints_ignore_reward_share_floor() {
-        let adjusted = Trader::effective_market_order_constraints(
-            crate::strategy::STRATEGY_ID_SESSIONBAND_V1,
-            EntryExecutionMode::SessionBand,
-            Some(MarketOrderConstraints {
-                min_notional_usd: 5.0,
-                min_size_shares: 50.0,
-                tick_size: 0.01,
-            }),
-        )
-        .expect("constraints");
-
-        assert_eq!(adjusted.min_notional_usd, 5.0);
-        assert_eq!(adjusted.min_size_shares, 0.0);
-    }
-
     #[test]
     fn evsnipe_constraints_ignore_reward_share_floor() {
         let adjusted = Trader::effective_market_order_constraints(

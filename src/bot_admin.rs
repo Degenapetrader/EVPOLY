@@ -1,9 +1,7 @@
 use crate::api::PolymarketApi;
-use crate::coinbase_ws::SharedCoinbaseBookState;
 use crate::config::Config;
 use crate::event_log::log_event;
 use crate::security::{harden_secret_file_permissions, write_secret_file};
-use crate::signal_state::SharedSignalState;
 use crate::strategy::{
     STRATEGY_ID_ENDGAME_SWEEP_V1, STRATEGY_ID_EVCURVE_V1, STRATEGY_ID_EVSNIPE_V1,
     STRATEGY_ID_MM_SPORT_V1, STRATEGY_ID_PREMARKET_V1, STRATEGY_ID_SESSIONBAND_V1,
@@ -27,8 +25,6 @@ pub struct BotAdminContext {
     pub config: Arc<Config>,
     pub api: Arc<PolymarketApi>,
     pub trader: Arc<Trader>,
-    pub signal_state: SharedSignalState,
-    pub coinbase_state: SharedCoinbaseBookState,
     pub simulation_mode: bool,
 }
 
@@ -37,16 +33,12 @@ impl BotAdminContext {
         config: Arc<Config>,
         api: Arc<PolymarketApi>,
         trader: Arc<Trader>,
-        signal_state: SharedSignalState,
-        coinbase_state: SharedCoinbaseBookState,
         simulation_mode: bool,
     ) -> Self {
         Self {
             config,
             api,
             trader,
-            signal_state,
-            coinbase_state,
             simulation_mode,
         }
     }
@@ -214,34 +206,6 @@ fn setting_specs() -> Vec<BotSettingSpec> {
             description: "Core monitor polling interval in ms.",
         },
         BotSettingSpec {
-            key: "EVPOLY_SIGNAL_LIVENESS_CHECK_SEC",
-            group: "speed",
-            strategy: None,
-            value_type: BotSettingType::Integer,
-            default_raw: "20",
-            min: Some(5.0),
-            max: Some(600.0),
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "Signal liveness watchdog interval in seconds.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_SIGNAL_LIVENESS_STALE_MS",
-            group: "speed",
-            strategy: None,
-            value_type: BotSettingType::Integer,
-            default_raw: "180000",
-            min: Some(15_000.0),
-            max: Some(3_600_000.0),
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "Signal freshness threshold in milliseconds.",
-        },
-        BotSettingSpec {
             key: "EVPOLY_PENDING_ORDERS_PRUNE_INTERVAL_SEC",
             group: "speed",
             strategy: None,
@@ -270,34 +234,6 @@ fn setting_specs() -> Vec<BotSettingSpec> {
             description: "Normal entry worker pool size.",
         },
         BotSettingSpec {
-            key: "EVPOLY_ENTRY_WORKER_COUNT_ENDGAME",
-            group: "speed",
-            strategy: Some("endgame"),
-            value_type: BotSettingType::Integer,
-            default_raw: "2",
-            min: Some(1.0),
-            max: Some(128.0),
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "Endgame worker pool size.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_ENTRY_WORKER_COUNT_EVCURVE",
-            group: "speed",
-            strategy: Some("evcurve"),
-            value_type: BotSettingType::Integer,
-            default_raw: "4",
-            min: Some(1.0),
-            max: Some(128.0),
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "EVcurve worker pool size.",
-        },
-        BotSettingSpec {
             key: "EVPOLY_ENTRY_WORKER_COUNT_EVSNIPE",
             group: "speed",
             strategy: Some("evsnipe"),
@@ -324,62 +260,6 @@ fn setting_specs() -> Vec<BotSettingSpec> {
             restart_required: true,
             config_fallback_key: None,
             description: "Global submit concurrency fallback.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_ENDGAME_POLL_MS",
-            group: "speed",
-            strategy: Some("endgame"),
-            value_type: BotSettingType::Integer,
-            default_raw: "500",
-            min: Some(20.0),
-            max: Some(60_000.0),
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "Endgame scheduler poll cadence in ms.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_ENDGAME_SAFETY_POLL_MS",
-            group: "speed",
-            strategy: Some("endgame"),
-            value_type: BotSettingType::Integer,
-            default_raw: "500",
-            min: Some(100.0),
-            max: Some(60_000.0),
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "Endgame safety wake-up poll in ms.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_EVCURVE_POLL_MS",
-            group: "speed",
-            strategy: Some("evcurve"),
-            value_type: BotSettingType::Integer,
-            default_raw: "250",
-            min: Some(100.0),
-            max: Some(60_000.0),
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "EVcurve polling cadence in ms.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_SESSIONBAND_POLL_MS",
-            group: "speed",
-            strategy: Some("sessionband"),
-            value_type: BotSettingType::Integer,
-            default_raw: "250",
-            min: Some(100.0),
-            max: Some(60_000.0),
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "SessionBand polling cadence in ms.",
         },
         BotSettingSpec {
             key: "EVPOLY_EVSNIPE_DISCOVERY_REFRESH_SEC",
@@ -439,48 +319,6 @@ fn setting_specs() -> Vec<BotSettingSpec> {
             description: "Enable deterministic premarket strategy scheduler.",
         },
         BotSettingSpec {
-            key: "EVPOLY_STRATEGY_ENDGAME_ENABLE",
-            group: "strategy",
-            strategy: Some("endgame"),
-            value_type: BotSettingType::Bool,
-            default_raw: "true",
-            min: None,
-            max: None,
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "Enable endgame sweep strategy.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_STRATEGY_EVCURVE_ENABLE",
-            group: "strategy",
-            strategy: Some("evcurve"),
-            value_type: BotSettingType::Bool,
-            default_raw: "true",
-            min: None,
-            max: None,
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "Enable EVcurve strategy.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_STRATEGY_SESSIONBAND_ENABLE",
-            group: "strategy",
-            strategy: Some("sessionband"),
-            value_type: BotSettingType::Bool,
-            default_raw: "false",
-            min: None,
-            max: None,
-            enum_values: &[],
-            mutable: false,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "SessionBand is disabled in OSS desktop builds.",
-        },
-        BotSettingSpec {
             key: "EVPOLY_STRATEGY_EVSNIPE_ENABLE",
             group: "strategy",
             strategy: Some("evsnipe"),
@@ -536,76 +374,6 @@ fn setting_specs() -> Vec<BotSettingSpec> {
             restart_required: true,
             config_fallback_key: None,
             description: "Global submit cap per token per period.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_MAX_ENDGAME_ENTRIES_PER_TIMEFRAME_PERIOD",
-            group: "risk",
-            strategy: Some("endgame"),
-            value_type: BotSettingType::Integer,
-            default_raw: "5",
-            min: Some(1.0),
-            max: Some(10_000.0),
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "Endgame entry cap per timeframe period.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_MAX_ENDGAME_SUBMITS_PER_TOKEN_PERIOD",
-            group: "risk",
-            strategy: Some("endgame"),
-            value_type: BotSettingType::Integer,
-            default_raw: "10",
-            min: Some(1.0),
-            max: Some(10_000.0),
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "Endgame submit cap per token per period.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_ENDGAME_PER_PERIOD_CAP_USD",
-            group: "risk",
-            strategy: Some("endgame"),
-            value_type: BotSettingType::Number,
-            default_raw: "250",
-            min: Some(1.0),
-            max: Some(10_000_000.0),
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "Endgame per-period notional cap.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_EVCURVE_STRATEGY_CAP_USD",
-            group: "risk",
-            strategy: Some("evcurve"),
-            value_type: BotSettingType::Number,
-            default_raw: "10000",
-            min: Some(1.0),
-            max: Some(10_000_000.0),
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "EVcurve total strategy cap.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_SESSIONBAND_STRATEGY_CAP_USD",
-            group: "risk",
-            strategy: Some("sessionband"),
-            value_type: BotSettingType::Number,
-            default_raw: "2000",
-            min: Some(1.0),
-            max: Some(10_000_000.0),
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "SessionBand total strategy cap.",
         },
         BotSettingSpec {
             key: "EVPOLY_MM_SPORT_HARD_DISABLE",
@@ -735,90 +503,6 @@ fn setting_specs() -> Vec<BotSettingSpec> {
             description: "Premarket base size in USD before symbol/timeframe multipliers.",
         },
         BotSettingSpec {
-            key: "EVPOLY_ENDGAME_BASE_SIZE_USD",
-            group: "strategy",
-            strategy: Some("endgame"),
-            value_type: BotSettingType::Number,
-            default_raw: "50",
-            min: Some(1.0),
-            max: Some(1_000_000.0),
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "Endgame base size in shares before symbol and hard tick multipliers.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_EVCURVE_BASE_SIZE_USD",
-            group: "strategy",
-            strategy: Some("evcurve"),
-            value_type: BotSettingType::Number,
-            default_raw: "10",
-            min: Some(1.0),
-            max: Some(1_000_000.0),
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "EVcurve base size in USD before symbol/timeframe multipliers.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_SESSIONBAND_BASE_SIZE_USD",
-            group: "strategy",
-            strategy: Some("sessionband"),
-            value_type: BotSettingType::Number,
-            default_raw: "10",
-            min: Some(1.0),
-            max: Some(1_000_000.0),
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "SessionBand base size in USD before symbol and tau multipliers.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_ENDGAME_SYMBOLS",
-            group: "strategy",
-            strategy: Some("endgame"),
-            value_type: BotSettingType::String,
-            default_raw: "BTC,ETH,SOL,XRP,DOGE,BNB,HYPE",
-            min: None,
-            max: None,
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "Endgame enabled symbols CSV.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_EVCURVE_SYMBOLS",
-            group: "strategy",
-            strategy: Some("evcurve"),
-            value_type: BotSettingType::String,
-            default_raw: "BTC,ETH,SOL,XRP,DOGE,BNB,HYPE",
-            min: None,
-            max: None,
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "EVcurve enabled symbols CSV.",
-        },
-        BotSettingSpec {
-            key: "EVPOLY_EVCURVE_TIMEFRAMES",
-            group: "strategy",
-            strategy: Some("evcurve"),
-            value_type: BotSettingType::String,
-            default_raw: "5m,15m,1h,4h",
-            min: None,
-            max: None,
-            enum_values: &[],
-            mutable: true,
-            restart_required: true,
-            config_fallback_key: None,
-            description: "EVcurve enabled timeframe CSV.",
-        },
-        BotSettingSpec {
             key: "EVPOLY_EVSNIPE_SYMBOLS",
             group: "strategy",
             strategy: Some("evsnipe"),
@@ -871,21 +555,6 @@ fn strategy_catalog() -> Vec<(&'static str, &'static str, &'static [&'static str
             &["premarket", "premarket_v1"],
         ),
         (
-            "endgame",
-            STRATEGY_ID_ENDGAME_SWEEP_V1,
-            &["endgame", "endgame_sweep_v1"],
-        ),
-        (
-            "evcurve",
-            STRATEGY_ID_EVCURVE_V1,
-            &["evcurve", "evcurve_v1"],
-        ),
-        (
-            "sessionband",
-            STRATEGY_ID_SESSIONBAND_V1,
-            &["sessionband", "sessionband_v1"],
-        ),
-        (
             "evsnipe",
             STRATEGY_ID_EVSNIPE_V1,
             &["evsnipe", "evsnipe_v1"],
@@ -924,9 +593,6 @@ fn strategy_enable_default(strategy_slug: &str) -> bool {
 fn strategy_enable_key(strategy_slug: &str) -> Option<&'static str> {
     match strategy_slug {
         "premarket" => Some("EVPOLY_STRATEGY_PREMARKET_ENABLE"),
-        "endgame" => Some("EVPOLY_STRATEGY_ENDGAME_ENABLE"),
-        "evcurve" => Some("EVPOLY_STRATEGY_EVCURVE_ENABLE"),
-        "sessionband" => Some("EVPOLY_STRATEGY_SESSIONBAND_ENABLE"),
         "evsnipe" => Some("EVPOLY_STRATEGY_EVSNIPE_ENABLE"),
         "mm_sport" => Some("EVPOLY_STRATEGY_MM_SPORT_ENABLE"),
         _ => None,
@@ -1387,40 +1053,6 @@ fn load_recent_events(max_lines: usize) -> Vec<Value> {
 
 async fn health_indicators(ctx: &BotAdminContext) -> Value {
     let now_ms = Utc::now().timestamp_millis();
-    let stale_age_ms = std::env::var("EVPOLY_SIGNAL_LIVENESS_STALE_MS")
-        .ok()
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(180_000)
-        .max(15_000);
-    let shared_signal_health_relevant = any_enabled_strategy_requires_shared_signal_health();
-    let shared_coinbase_health_relevant = any_enabled_strategy_requires_shared_coinbase_health();
-
-    let (signal_newest_update_ms, signal_source_ages) = {
-        let guard = ctx.signal_state.read().await;
-        (
-            guard.newest_source_update_ms(),
-            guard.source_ages_ms(now_ms),
-        )
-    };
-    let signal_age_ms = if signal_newest_update_ms > 0 {
-        now_ms.saturating_sub(signal_newest_update_ms)
-    } else {
-        i64::MAX
-    };
-    let signal_stale = shared_signal_health_relevant
-        && (signal_newest_update_ms <= 0 || signal_age_ms > stale_age_ms);
-
-    let (coinbase_last_update_ms, coinbase_feed_state) = {
-        let guard = ctx.coinbase_state.read().await;
-        (guard.last_update_ms, format!("{:?}", guard.feed_state))
-    };
-    let coinbase_age_ms = if coinbase_last_update_ms > 0 {
-        now_ms.saturating_sub(coinbase_last_update_ms)
-    } else {
-        i64::MAX
-    };
-    let coinbase_stale = shared_coinbase_health_relevant
-        && (coinbase_last_update_ms <= 0 || coinbase_age_ms > stale_age_ms);
 
     let events = load_recent_events(2_000);
     let window_start_ms = now_ms.saturating_sub(10 * 60 * 1_000);
@@ -1479,22 +1111,6 @@ async fn health_indicators(ctx: &BotAdminContext) -> Value {
 
     let indicators = vec![
         json!({
-            "key": "signals.newest_update_age_ms",
-            "effective_value": if !shared_signal_health_relevant || signal_age_ms == i64::MAX { Value::Null } else { json!(signal_age_ms) },
-            "source": "runtime",
-            "default_value": stale_age_ms,
-            "restart_required": false,
-            "constraints": {"type": "integer", "max": stale_age_ms}
-        }),
-        json!({
-            "key": "coinbase.last_update_age_ms",
-            "effective_value": if !shared_coinbase_health_relevant || coinbase_age_ms == i64::MAX { Value::Null } else { json!(coinbase_age_ms) },
-            "source": "runtime",
-            "default_value": stale_age_ms,
-            "restart_required": false,
-            "constraints": {"type": "integer", "max": stale_age_ms}
-        }),
-        json!({
             "key": "runtime.contention_events_10m",
             "effective_value": contention_events_10m,
             "source": "runtime",
@@ -1534,14 +1150,6 @@ async fn health_indicators(ctx: &BotAdminContext) -> Value {
         "fetched_at_ms": now_ms,
         "indicators": indicators,
         "status": {
-            "signal_stale": signal_stale,
-            "coinbase_stale": coinbase_stale,
-            "shared_signal_health_relevant": shared_signal_health_relevant,
-            "shared_coinbase_health_relevant": shared_coinbase_health_relevant,
-            "signal_newest_update_ms": if signal_newest_update_ms > 0 { Some(signal_newest_update_ms) } else { None },
-            "coinbase_last_update_ms": if coinbase_last_update_ms > 0 { Some(coinbase_last_update_ms) } else { None },
-            "coinbase_feed_state": coinbase_feed_state,
-            "signal_source_ages_ms": signal_source_ages,
             "contention_events_10m": contention_events_10m,
             "queue_pressure_events_10m": queue_pressure_events_10m,
             "failed_events_10m": failed_events_10m,
@@ -1550,8 +1158,7 @@ async fn health_indicators(ctx: &BotAdminContext) -> Value {
             "clob_auth_failure_degraded": clob_auth_failure_degraded,
             "clob_auth_last_failure_ts_ms": clob_auth_last_failure_ts_ms,
             "clob_auth_last_failure_age_ms": clob_auth_last_failure_age_ms,
-            "stale_age_threshold_ms": stale_age_ms,
-            "overall": if signal_stale || coinbase_stale || clob_auth_failure_degraded {
+            "overall": if clob_auth_failure_degraded {
                 "degraded"
             } else {
                 "healthy"
@@ -1566,8 +1173,6 @@ async fn health_indicators(ctx: &BotAdminContext) -> Value {
 fn strategy_label(strategy_slug: &str) -> &'static str {
     match strategy_slug {
         "premarket" => "Premarket",
-        "endgame" => "Endgame",
-        "evcurve" => "EVCurve",
         "evsnipe" => "EVSnipe",
         "mm_sport" => "MM Sport",
         _ => "Strategy",
@@ -1575,33 +1180,10 @@ fn strategy_label(strategy_slug: &str) -> &'static str {
 }
 
 fn strategy_enabled(strategy_slug: &str) -> bool {
-    if matches!(strategy_slug, "endgame" | "evcurve" | "sessionband") {
-        return false;
-    }
     strategy_enable_key(strategy_slug)
         .and_then(|key| std::env::var(key).ok())
         .and_then(|raw| parse_bool_raw(raw.as_str()))
         .unwrap_or_else(|| strategy_enable_default(strategy_slug))
-}
-
-fn strategy_requires_shared_signal_health(strategy_slug: &str) -> bool {
-    matches!(strategy_slug, "endgame" | "evcurve" | "sessionband")
-}
-
-fn strategy_requires_shared_coinbase_health(strategy_slug: &str) -> bool {
-    matches!(strategy_slug, "endgame" | "evcurve" | "sessionband")
-}
-
-fn any_enabled_strategy_requires_shared_signal_health() -> bool {
-    strategy_catalog()
-        .into_iter()
-        .any(|(slug, _, _)| strategy_enabled(slug) && strategy_requires_shared_signal_health(slug))
-}
-
-fn any_enabled_strategy_requires_shared_coinbase_health() -> bool {
-    strategy_catalog().into_iter().any(|(slug, _, _)| {
-        strategy_enabled(slug) && strategy_requires_shared_coinbase_health(slug)
-    })
 }
 
 fn strategy_slug_for_id(strategy_id: &str) -> Option<&'static str> {
@@ -1620,16 +1202,24 @@ fn strategy_slug_for_id(strategy_id: &str) -> Option<&'static str> {
 fn strategy_label_from_id(strategy_id: &str) -> String {
     strategy_slug_for_id(strategy_id)
         .map(strategy_label)
-        .unwrap_or_else(|| strategy_id)
+        .or_else(|| retired_strategy_label(strategy_id))
+        .unwrap_or(strategy_id)
         .to_string()
+}
+
+/// Labels for strategies removed in 2.7.0, so old history rows still read well.
+fn retired_strategy_label(strategy_id: &str) -> Option<&'static str> {
+    match strategy_id.trim().to_ascii_lowercase().as_str() {
+        STRATEGY_ID_ENDGAME_SWEEP_V1 => Some("Endgame"),
+        STRATEGY_ID_EVCURVE_V1 => Some("EVCurve"),
+        STRATEGY_ID_SESSIONBAND_V1 => Some("SessionBand"),
+        _ => None,
+    }
 }
 
 fn strategy_symbol_env_key(strategy_slug: &str) -> Option<&'static str> {
     match strategy_slug {
-        "endgame" => Some("EVPOLY_ENDGAME_SYMBOLS"),
-        "evcurve" => Some("EVPOLY_EVCURVE_SYMBOLS"),
         "evsnipe" => Some("EVPOLY_EVSNIPE_SYMBOLS"),
-        "sessionband" => Some("EVPOLY_SESSIONBAND_SYMBOLS"),
         _ => None,
     }
 }
@@ -1708,55 +1298,6 @@ fn market_data_blocker_from_health(health: &Value) -> Option<String> {
         .unwrap_or(false)
     {
         return Some("Trading authentication needs to recover.".to_string());
-    }
-    if health_status_value(health, "shared_signal_health_relevant")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        && health_status_value(health, "signal_stale")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    {
-        return Some("Waiting for live market data to recover.".to_string());
-    }
-    if health_status_value(health, "shared_coinbase_health_relevant")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        && health_status_value(health, "coinbase_stale")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    {
-        return Some("Waiting for price feeds to recover.".to_string());
-    }
-    if health_status_value(health, "failed_events_10m")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        >= 10
-    {
-        return Some("The bot hit repeated runtime errors and needs attention.".to_string());
-    }
-    None
-}
-
-fn strategy_market_data_blocker_from_health(health: &Value, strategy_slug: &str) -> Option<String> {
-    if health_status_value(health, "clob_auth_failure_degraded")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Some("Trading authentication needs to recover.".to_string());
-    }
-    if strategy_requires_shared_signal_health(strategy_slug)
-        && health_status_value(health, "signal_stale")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    {
-        return Some("Waiting for live market data to recover.".to_string());
-    }
-    if strategy_requires_shared_coinbase_health(strategy_slug)
-        && health_status_value(health, "coinbase_stale")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    {
-        return Some("Waiting for price feeds to recover.".to_string());
     }
     if health_status_value(health, "failed_events_10m")
         .and_then(Value::as_u64)
@@ -2029,7 +1570,7 @@ async fn build_ui_strategy_states_uncached(ctx: &BotAdminContext) -> Vec<UiStrat
                 "mm_sport" => Some("Waiting for sports reward markets worth quoting.".to_string()),
                 _ => None,
             };
-            let market_data_blocker = strategy_market_data_blocker_from_health(&health, slug);
+            let market_data_blocker = market_data_blocker_from_health(&health);
             let blocker_reason = if !enabled {
                 None
             } else if let Some(reason) = market_data_blocker {
@@ -2134,47 +1675,6 @@ async fn collect_doctor_issues(
 
     let health = health_indicators(ctx).await;
     let status = health.get("status").cloned().unwrap_or_else(|| json!({}));
-    let shared_signal_health_relevant = status
-        .get("shared_signal_health_relevant")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let shared_coinbase_health_relevant = status
-        .get("shared_coinbase_health_relevant")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if status
-        .get("signal_stale")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        && shared_signal_health_relevant
-    {
-        issues.push(DoctorIssue {
-            id: "health:signal_stale".to_string(),
-            severity: "critical",
-            key: None,
-            summary: "Signal pipeline appears stale beyond configured threshold".to_string(),
-            recommended_fix: None,
-            auto_fixable: false,
-            details: status.clone(),
-        });
-    }
-    if status
-        .get("coinbase_stale")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        && shared_coinbase_health_relevant
-    {
-        issues.push(DoctorIssue {
-            id: "health:coinbase_stale".to_string(),
-            severity: "critical",
-            key: None,
-            summary: "Coinbase book feed appears stale beyond configured threshold".to_string(),
-            recommended_fix: None,
-            auto_fixable: false,
-            details: status.clone(),
-        });
-    }
-
     let contention = status
         .get("contention_events_10m")
         .and_then(Value::as_u64)
@@ -2822,6 +2322,21 @@ pub async fn try_handle_bot_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_strategies_are_not_listed_but_keep_history_labels() {
+        assert!(normalize_strategy_slug("endgame").is_none());
+        assert!(normalize_strategy_slug("evcurve_v1").is_none());
+        assert!(normalize_strategy_slug("sessionband").is_none());
+        assert_eq!(strategy_label_from_id("endgame_sweep_v1"), "Endgame");
+        assert_eq!(strategy_label_from_id("EVCURVE_V1"), "EVCurve");
+        assert_eq!(strategy_label_from_id("sessionband_v1"), "SessionBand");
+        assert_eq!(strategy_label_from_id("premarket_v1"), "Premarket");
+        assert_eq!(strategy_label_from_id("other_v9"), "other_v9");
+        assert!(setting_specs()
+            .iter()
+            .all(|spec| !matches!(spec.strategy, Some("endgame" | "evcurve" | "sessionband"))));
+    }
 
     fn spec_number() -> BotSettingSpec {
         BotSettingSpec {

@@ -4,8 +4,6 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use crate::signal_state::SignalState;
-
 pub const STRATEGY_ID_PREMARKET_V1: &str = "premarket_v1";
 pub const STRATEGY_ID_ENDGAME_SWEEP_V1: &str = "endgame_sweep_v1";
 pub const STRATEGY_ID_EVCURVE_V1: &str = "evcurve_v1";
@@ -362,53 +360,13 @@ pub fn new_shared_strategy_book() -> SharedStrategyBook {
     Arc::new(RwLock::new(StrategyBook::default()))
 }
 
+/// Neutral "skip" decision. The signal-driven trade branch was removed with the shared
+/// signal feeds in 2.7.0; this is kept as a deterministic decision template.
 pub fn fallback_strategy(
     timeframe: Timeframe,
     market_open_ts: i64,
-    signals: &SignalState,
     reason: &str,
 ) -> StrategyDecision {
-    let adx = signals.trend.adx.unwrap_or(0.0);
-    let trend_score = signals.trend.trend_score.unwrap_or(0.0);
-    let plus = signals.trend.di_plus.unwrap_or(0.0);
-    let minus = signals.trend.di_minus.unwrap_or(0.0);
-    let volume_ratio = signals.binance_flow.volume_ratio_1m.unwrap_or(1.0);
-
-    let weak_regime = adx < 18.0 || trend_score.abs() < 20.0 || volume_ratio < 0.7;
-    if weak_regime {
-        return StrategyDecision {
-            strategy_id: default_strategy_id(),
-            market_key: default_market_key(),
-            asset_symbol: default_asset_symbol(),
-            timeframe,
-            market_open_ts,
-            generated_at_ms: chrono::Utc::now().timestamp_millis(),
-            source: "fallback".to_string(),
-            action: StrategyAction::Skip,
-            direction: None,
-            mode: None,
-            confidence: 0.0,
-            accumulation: None,
-            exit_plan: None,
-            reasoning: format!("Fallback skip: weak regime ({})", reason),
-            telemetry: None,
-        };
-    }
-
-    let direction = if plus >= minus {
-        Direction::Up
-    } else {
-        Direction::Down
-    };
-
-    let (max_price, target_size_usd) = match timeframe {
-        Timeframe::M5 => (0.40, 15.0),
-        Timeframe::M15 => (0.42, 25.0),
-        Timeframe::H1 => (0.45, 40.0),
-        Timeframe::H4 => (0.50, 60.0),
-        Timeframe::D1 => (0.50, 60.0),
-    };
-
     StrategyDecision {
         strategy_id: default_strategy_id(),
         market_key: default_market_key(),
@@ -417,76 +375,15 @@ pub fn fallback_strategy(
         market_open_ts,
         generated_at_ms: chrono::Utc::now().timestamp_millis(),
         source: "fallback".to_string(),
-        action: StrategyAction::Trade,
-        direction: Some(direction),
-        mode: Some("CONSERVATIVE_FALLBACK".to_string()),
-        confidence: 0.45,
-        accumulation: Some(AccumulationPlan {
-            max_price,
-            target_size_usd,
-            order_type: "LIMIT".to_string(),
-            urgency: "NORMAL".to_string(),
-            fair_probability: Some(max_price),
-            uncertainty: None,
-            ev_floor_bps: None,
-            ladder: Some(default_ladder(timeframe)),
-        }),
-        exit_plan: Some(ExitPlan {
-            take_profit_prices: vec![0.60, 0.80],
-            take_profit_pcts: vec![50.0, 50.0],
-            stop_loss_price: 0.15,
-            whale_exit_enabled: true,
-            whale_exit_threshold_usd: 1_000_000.0,
-        }),
-        reasoning: format!(
-            "Fallback trade: deterministic conservative mode ({})",
-            reason
-        ),
+        action: StrategyAction::Skip,
+        direction: None,
+        mode: None,
+        confidence: 0.0,
+        accumulation: None,
+        exit_plan: None,
+        reasoning: format!("Fallback skip: weak regime ({})", reason),
         telemetry: None,
     }
-}
-
-pub fn default_ladder(timeframe: Timeframe) -> LadderPlan {
-    let (prices, sizes, cancels): (Vec<f64>, Vec<f64>, Vec<f64>) = match timeframe {
-        Timeframe::M5 => (
-            vec![0.40, 0.32, 0.24, 0.16],
-            vec![0.50, 0.26, 0.16, 0.08],
-            vec![0.22, 0.35, 0.50, 0.65],
-        ),
-        Timeframe::M15 => (
-            vec![0.40, 0.30, 0.20, 0.10],
-            vec![0.50, 0.26, 0.16, 0.08],
-            vec![0.30, 0.45, 0.60, 0.75],
-        ),
-        Timeframe::H1 => (
-            vec![0.45, 0.35, 0.25, 0.15],
-            vec![0.45, 0.30, 0.17, 0.08],
-            vec![0.35, 0.50, 0.70, 0.85],
-        ),
-        Timeframe::H4 => (
-            vec![0.50, 0.40, 0.30, 0.20],
-            vec![0.45, 0.30, 0.17, 0.08],
-            vec![0.40, 0.55, 0.75, 0.90],
-        ),
-        Timeframe::D1 => (
-            vec![0.50, 0.40, 0.30, 0.20],
-            vec![0.45, 0.30, 0.17, 0.08],
-            vec![0.40, 0.55, 0.75, 0.90],
-        ),
-    };
-
-    let rungs = prices
-        .into_iter()
-        .zip(sizes.into_iter())
-        .zip(cancels.into_iter())
-        .map(|((price, size_pct), cancel_after_pct)| LadderRung {
-            price,
-            size_pct,
-            cancel_after_pct,
-        })
-        .collect::<Vec<_>>();
-
-    LadderPlan { rungs }
 }
 
 #[cfg(test)]
@@ -496,7 +393,7 @@ mod tests {
     #[test]
     fn strategy_book_keeps_separate_slots_per_strategy() {
         let mut book = StrategyBook::default();
-        let mut a = fallback_strategy(Timeframe::M15, 1_700_000_000, &SignalState::default(), "a");
+        let mut a = fallback_strategy(Timeframe::M15, 1_700_000_000, "a");
         a.strategy_id = STRATEGY_ID_PREMARKET_V1.to_string();
         a.generated_at_ms = 1_000;
         let mut b = a.clone();
@@ -512,8 +409,7 @@ mod tests {
     #[test]
     fn strategy_book_replaces_only_within_same_slot() {
         let mut book = StrategyBook::default();
-        let mut old =
-            fallback_strategy(Timeframe::M5, 1_700_000_000, &SignalState::default(), "old");
+        let mut old = fallback_strategy(Timeframe::M5, 1_700_000_000, "old");
         old.strategy_id = STRATEGY_ID_PREMARKET_V1.to_string();
         old.generated_at_ms = 100;
         let mut newer = old.clone();
@@ -552,8 +448,7 @@ mod tests {
     #[test]
     fn strategy_book_keeps_separate_slots_per_market_key() {
         let mut book = StrategyBook::default();
-        let mut btc =
-            fallback_strategy(Timeframe::M5, 1_700_000_000, &SignalState::default(), "btc");
+        let mut btc = fallback_strategy(Timeframe::M5, 1_700_000_000, "btc");
         btc.strategy_id = STRATEGY_ID_PREMARKET_V1.to_string();
         btc.market_key = "btc".to_string();
         btc.asset_symbol = "BTC".to_string();

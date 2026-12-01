@@ -1,7 +1,13 @@
 # Strategy Changelog
 
 This file documents EVPoly strategy architecture, decision flow, and change history.
-When strategy logic/config is changed, add a new dated entry under `## Change Log
+When strategy logic/config is changed, add a new dated entry under `## Change Log`.
+
+Current operator-facing behavior is summarized in `README.md` and `docs/*.md`.
+This file is append-heavy history plus high-level architecture notes.
+Older entries may reference env keys that were removed in later commits.
+
+## Change Log
 
 ### 2026-12-01 — v2.7.0 Polymarket Protocol V2 trading core (all wallet types)
 - Shared order path for every strategy: Protocol V2 position IDs (bits 40..=103 clear) now sign for Exchange V3 `0xe3333700cA9d93003F00f0F71f8515005F6c00Aa` with EIP-712 domain version "3" for EOA (0), Proxy (1), Safe (2) and Deposit Wallet (3); CTF token IDs keep the CTF Exchange V2 and domain "2"; a V1 payload with a V2 id is refused (vendored SDK `sign`/`sign_with_neg_risk`). The local fallback order id uses the same neg-risk flag and domain as the signature (`src/api.rs`).
@@ -10,22 +16,22 @@ When strategy logic/config is changed, add a new dated entry under `## Change Lo
 - Deposit Wallet funder: `POLY_DEPOSIT_WALLET_ADDRESS`, with `POLY_FUNDER_WALLET_ADDRESS` as an alias (different values are refused); wallet addresses are accepted in any hex case and normalized to EIP-55. An unset `POLY_SIGNATURE_TYPE` keeps the 2.6.3 default. Deposit Wallet batch order posts stay disabled.
 - Approvals are check-only: startup reads the pUSD allowances (Exchange V3, CTF Exchange, Neg Risk CTF Exchange, Neg Risk Adapter 0xd91E or 0xadA2) and the Conditional Tokens / PositionManager operator approvals, and logs one warning plus a `wallet_setup_incomplete` event; the runtime never sends Protocol V2 approval transactions. New `--wallet-check` prints one JSON readiness line (exit 0 ready, 2 setup incomplete, 1 error) without placing orders or sending transactions (`src/wallet_check.rs`, `src/main.rs`).
 
-### 2026-09-18 — v2.6.3 local operation and strategy retirement
-- Premarket/shared timeframe discovery now queries Polymarket directly for all supported symbols/timeframes (`src/main.rs`); remove Alpha 1/2 discovery and decision clients and automatic onboarding. Existing local ladders and Hit-only EVSnipe are preserved.
-- Endgame/EVCurve are permanently disabled in runtime config, admin status, and entry submission; saved env flags cannot restore them. SessionBand stays disabled. Existing positions retain close/redeem handling.
-- Proxy/Safe wallet operations use user-owned Polymarket relayer API credentials; remove EVPOLY AWS signer fallback. Builder attribution and license remain unchanged.
-`.
-
-Current operator-facing behavior is summarized in `README.md` and `docs/*.md`.
-This file is append-heavy history plus high-level architecture notes.
-Older entries may reference env keys that were removed in later commits.
-
-## Change Log
-
 ### 2026-12-01 — v2.7.0 deposit wallet on-chain actions, V2 settlement, Data API v2
 - All strategies (settlement/redemption, all symbols/timeframes): Polymarket's AutoRedeemer collects Protocol V2 winnings, so the redeem and merge sweeps skip V2 conditions/position ids, and a V2 trade is no longer closed as `already_redeemed` at 0 USD when its outcome balance reads zero. It settles on the market result instead: the EXIT is booked at the resolved value and a V2 winner is recorded `not_required` / `v2_winner_polymarket_auto_redeem` with its payout (`src/trader.rs`, `src/api.rs`).
 - Deposit wallets (`POLY_SIGNATURE_TYPE=3`) now run V1 redeem, merge and USDC.e wrap as signed relayer `WALLET` batches (EIP-712 `DepositWallet` v1 domain, factory `0x00000000000Fb5C9ADea0298D729A0CB3823Cc07`) with the user's `RELAYER_API_KEY` / `RELAYER_API_KEY_ADDRESS`. Deposit wallet approvals stay check-only. V1 redeem/merge routing: standard markets use Conditional Tokens with USDC.e collateral; neg-risk markets use the NegRiskCtfCollateralAdapter `0xadA2005600Dec949baf300f4C6120000bDB6eAab` with pUSD (the retired adapter `0xd91E…` is refused by the relayer) (`src/api.rs`, `src/bin/wrap_pusd.rs`).
 - Data API v1 was retired (HTTP 410). Wallet positions, activity, and the `mm_sport_v1` holder-intel reads (market holders, wallet trades, closed positions) now use `/v2/positions`, `/v2/activity` and `/v2/trades` with cursor paging (`src/api.rs`, `src/mm_sport_holder_intel.rs`, `scripts/wallet_history_sync.py`, `scripts/fill_forensics.sh`).
+
+### 2026-12-01 — v2.7.0 Up/Down market slugs, ET windows, Polymarket settlement, RTDS removed
+- `premarket_v1` (1h, 4h) and shared timeframe discovery, all symbols (BTC, ETH, SOL, XRP, DOGE, BNB, HYPE): 1h and daily markets are looked up under Polymarket's current `<sym>-updown-1h-<hour start>` and `<sym>-updown-1d-<12:00 ET open>` slugs first, with the legacy `<asset>-up-or-down-...` slugs as fallback and an exact slug match (`src/main.rs` `discover_market_for_timeframe_once_local`, `h1_discovery_candidates`, `d1_discovery_candidates`). Unknown symbols no longer fall back to the BTC market for 1h/1d.
+- `premarket_v1` 4h: 4h windows follow the ET wall clock (00/04/08/12/16/20 ET, e.g. `btc-updown-4h-1796101200` = 05:00Z in winter). The scheduler now fires the 4h intent at minute 56 of the hour before an ET 4h boundary instead of UTC `hour % 4 == 3`, and discovery/prewarm use the ET open (`src/strategy.rs` `h4_period_bounds_for_timestamp`, `src/strategy_decider.rs`, `src/main.rs`). Summer (EDT) behaviour is unchanged; winter (EST) 4h intents were previously one hour early and found no market.
+- Daily (1d) windows: 12:00 ET to 12:00 ET is computed from calendar dates, so DST weekends give 23 h / 25 h windows instead of a fixed 86,400 s (`src/strategy.rs` `d1_period_bounds_for_timestamp`, used by `src/main.rs` and `src/bin/alpha_service.rs`).
+- Settlement fallback for crypto Up/Down positions (all strategies except `evsnipe_v1`): after `EVPOLY_SETTLEMENT_PROXY_INFERENCE_DELAY_SEC` (default 120 s) without CLOB winner flags or a decisive book, the outcome now comes from Polymarket's Gamma event (`outcomePrices` when closed and resolved, else `eventMetadata.finalPrice >= priceToBeat`, tie = Up). Binance/Coinbase candles are no longer used; with no Gamma answer the trade stays unresolved until the CLOB winner appears (`src/api.rs` `fetch_gamma_updown_outcome`, `src/trader.rs` `check_market_result_with_fallback`). EVSnipe hit-price trades (tagged `1d`) are excluded from this fallback.
+- `endgame_sweep_v1` (retired, cannot run): the RTDS Chainlink oracle guard and its six `EVPOLY_ENDGAME_RTDS_*` env keys are removed with `src/endgame_rtds.rs` and the SDK `rtds` feature. No strategy uses RTDS or a Chainlink key.
+
+### 2026-09-18 — v2.6.3 local operation and strategy retirement
+- Premarket/shared timeframe discovery now queries Polymarket directly for all supported symbols/timeframes (`src/main.rs`); remove Alpha 1/2 discovery and decision clients and automatic onboarding. Existing local ladders and Hit-only EVSnipe are preserved.
+- Endgame/EVCurve are permanently disabled in runtime config, admin status, and entry submission; saved env flags cannot restore them. SessionBand stays disabled. Existing positions retain close/redeem handling.
+- Proxy/Safe wallet operations use user-owned Polymarket relayer API credentials; remove EVPOLY AWS signer fallback. Builder attribution and license remain unchanged.
 
 ### 2026-07-07
 - `premarket_v1` / `mm_sport_v1`: raised local GTD BUY expirations to Polymarket's current 185-second minimum (`src/api.rs`, `src/trader.rs`, `src/main.rs`, `src/mm/mod.rs`, `.env.example`, `.env.full.example`). Generic BUY/GTD order placement, Premarket ladder expiry calculation, and MM Sport quote expiry sampling/submission now clamp shorter saved/env values up to 185 seconds. MM Sport quote expiry defaults changed from `65..185` to `185..300` seconds so refreshed desktop profiles emit exchange-valid expirations.

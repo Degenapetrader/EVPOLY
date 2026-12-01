@@ -4952,43 +4952,138 @@ impl PolymarketApi {
             .map(|(open_px, _)| open_px))
     }
 
-    /// Fallback proxy resolver for up/down markets when CLOB winner flags are delayed.
-    /// Returns `Some(true)` if proxy close > proxy open (UP wins), `Some(false)` for DOWN,
-    /// and `None` when data is unavailable or flat.
-    pub async fn infer_updown_outcome_from_proxy_candle(
-        &self,
-        symbol: &str,
-        timeframe: &str,
-        period_open_ts: u64,
-    ) -> Result<Option<bool>> {
-        let Some(period_seconds) = Self::timeframe_seconds_for_proxy_resolution(timeframe) else {
-            return Ok(None);
-        };
-        let period_close_ts = period_open_ts.saturating_add(period_seconds);
-        if period_close_ts <= period_open_ts {
-            return Ok(None);
-        }
-
-        let source_tf = timeframe.trim().to_ascii_lowercase();
-        let maybe_open_close = if matches!(source_tf.as_str(), "1h" | "1d" | "d1" | "24h" | "daily")
+    /// Settlement fallback for crypto Up/Down markets when CLOB winner flags are delayed.
+    /// Reads Polymarket's own result for `market_slug` from Gamma (`/events/slug/<slug>`):
+    /// the final `outcomePrices` once the market is closed and resolved, otherwise the
+    /// Chainlink start/final prices Polymarket publishes in `eventMetadata`
+    /// (`priceToBeat`, `finalPrice`; Up when final >= start). Returns `Some(true)` when Up
+    /// won, `Some(false)` when Down won and `None` when Polymarket has no answer yet.
+    /// Never uses exchange candles: callers keep waiting for the CLOB winner instead.
+    pub async fn fetch_gamma_updown_outcome(&self, market_slug: &str) -> Result<Option<bool>> {
+        let slug = market_slug.trim();
+        if slug.is_empty()
+            || !slug
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
-            self.fetch_binance_open_close(symbol, timeframe, period_open_ts, period_close_ts)
-                .await?
-        } else {
-            self.fetch_coinbase_open_close(symbol, timeframe, period_open_ts, period_close_ts)
-                .await?
-        };
+            return Ok(None);
+        }
+        let url = format!("{}/events/slug/{}", self.gamma_url, slug);
+        let response = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("gamma event request failed slug={}", slug))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            anyhow::bail!("gamma event status={} slug={}", status, slug);
+        }
+        let event: Value = response
+            .json()
+            .await
+            .with_context(|| format!("gamma event parse failed slug={}", slug))?;
+        Ok(Self::gamma_updown_outcome_from_event(
+            &event,
+            slug,
+            Utc::now().timestamp(),
+        ))
+    }
 
-        let Some((open_px, close_px)) = maybe_open_close else {
-            return Ok(None);
-        };
-        if !open_px.is_finite() || !close_px.is_finite() || open_px <= 0.0 || close_px <= 0.0 {
-            return Ok(None);
+    /// Pure parser behind [`Self::fetch_gamma_updown_outcome`]. Only markets whose outcomes
+    /// are exactly Up and Down qualify; anything ambiguous returns `None`.
+    pub fn gamma_updown_outcome_from_event(
+        event: &Value,
+        market_slug: &str,
+        now_ts: i64,
+    ) -> Option<bool> {
+        fn string_array(value: Option<&Value>) -> Option<Vec<String>> {
+            match value? {
+                Value::Array(items) => items
+                    .iter()
+                    .map(|item| match item {
+                        Value::String(s) => Some(s.trim().to_string()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+                    .collect(),
+                Value::String(raw) => serde_json::from_str::<Vec<String>>(raw)
+                    .ok()
+                    .map(|items| items.into_iter().map(|s| s.trim().to_string()).collect()),
+                _ => None,
+            }
         }
-        if (close_px - open_px).abs() <= 1e-12 {
-            return Ok(None);
+        fn positive_finite(value: Option<&Value>) -> Option<f64> {
+            let parsed = match value? {
+                Value::Number(n) => n.as_f64(),
+                Value::String(s) => s.trim().parse::<f64>().ok(),
+                _ => None,
+            }?;
+            (parsed.is_finite() && parsed > 0.0).then_some(parsed)
         }
-        Ok(Some(close_px > open_px))
+
+        let markets = event.get("markets")?.as_array()?;
+        let market = markets
+            .iter()
+            .find(|m| {
+                m.get("slug")
+                    .and_then(Value::as_str)
+                    .is_some_and(|slug| slug.trim().eq_ignore_ascii_case(market_slug.trim()))
+            })
+            .or_else(|| (markets.len() == 1).then(|| &markets[0]))?;
+
+        let outcomes = string_array(market.get("outcomes"))?;
+        if outcomes.len() != 2 {
+            return None;
+        }
+        let up_idx = outcomes.iter().position(|o| o.eq_ignore_ascii_case("up"))?;
+        let down_idx = outcomes
+            .iter()
+            .position(|o| o.eq_ignore_ascii_case("down"))?;
+
+        // 1) Final settlement prices once Polymarket closed and resolved the market.
+        let closed = market
+            .get("closed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let resolved = market
+            .get("umaResolutionStatus")
+            .and_then(Value::as_str)
+            .is_some_and(|status| status.trim().eq_ignore_ascii_case("resolved"));
+        if closed && resolved {
+            if let Some(prices) = string_array(market.get("outcomePrices")) {
+                let price_at = |idx: usize| {
+                    prices
+                        .get(idx)
+                        .and_then(|raw| raw.parse::<f64>().ok())
+                        .filter(|p| p.is_finite())
+                };
+                match (price_at(up_idx), price_at(down_idx)) {
+                    (Some(up), Some(down)) if up == 1.0 && down == 0.0 => return Some(true),
+                    (Some(up), Some(down)) if up == 0.0 && down == 1.0 => return Some(false),
+                    _ => {}
+                }
+            }
+        }
+
+        // 2) Chainlink start/final prices published by Polymarket after the window ends.
+        //    Up/Down markets resolve Up when final >= start (a tie is Up).
+        let end_ts = market
+            .get("endDate")
+            .or_else(|| event.get("endDate"))
+            .and_then(Value::as_str)
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw.trim()).ok())
+            .map(|dt| dt.timestamp())?;
+        if now_ts < end_ts {
+            return None;
+        }
+        let metadata = event.get("eventMetadata")?;
+        let price_to_beat = positive_finite(metadata.get("priceToBeat"))?;
+        let final_price = positive_finite(metadata.get("finalPrice"))?;
+        Some(final_price >= price_to_beat)
     }
 
     fn best_bid_ask_from_orderbook(
@@ -12548,5 +12643,133 @@ mod tests {
         let err = parse_active_markets_payload(malformed).expect_err("must fail");
         let text = err.to_string();
         assert!(text.contains("Failed to parse active markets event row"));
+    }
+
+    // Shapes copied from Gamma /events/slug/<slug> on 1 Dec 2026 (btc-updown-1h-1796097600,
+    // btc-updown-4h-1796086800 and the still-open btc-updown-1h-1796104800).
+    fn gamma_updown_event(
+        slug: &str,
+        closed: bool,
+        uma: Option<&str>,
+        outcome_prices: &str,
+        metadata: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        let mut market = serde_json::json!({
+            "slug": slug,
+            "outcomes": "[\"Up\", \"Down\"]",
+            "outcomePrices": outcome_prices,
+            "closed": closed,
+            "endDate": "2026-12-01T05:00:00Z"
+        });
+        if let Some(status) = uma {
+            market["umaResolutionStatus"] = serde_json::json!(status);
+        }
+        let mut event = serde_json::json!({
+            "slug": slug,
+            "closed": closed,
+            "endDate": "2026-12-01T05:00:00Z",
+            "markets": [market]
+        });
+        if let Some(metadata) = metadata {
+            event["eventMetadata"] = metadata;
+        }
+        event
+    }
+
+    const AFTER_END: i64 = 1_796_097_600 + 3_600 + 300;
+
+    #[test]
+    fn gamma_updown_outcome_reads_resolved_outcome_prices() {
+        let slug = "btc-updown-4h-1796086800";
+        let up = gamma_updown_event(slug, true, Some("resolved"), "[\"1\", \"0\"]", None);
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&up, slug, AFTER_END),
+            Some(true)
+        );
+        let down = gamma_updown_event(
+            slug,
+            true,
+            Some("resolved"),
+            "[\"0\", \"1\"]",
+            Some(serde_json::json!({"priceToBeat": 1.0, "finalPrice": 2.0})),
+        );
+        // Resolved outcome prices win over the published prices.
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&down, slug, AFTER_END),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn gamma_updown_outcome_uses_published_chainlink_prices_with_tie_up() {
+        let slug = "btc-updown-1h-1796097600";
+        let down = gamma_updown_event(
+            slug,
+            false,
+            None,
+            "[\"0.02\", \"0.98\"]",
+            Some(serde_json::json!({
+                "finalPrice": 60480.286202596624,
+                "priceToBeat": 60494.57810346816
+            })),
+        );
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&down, slug, AFTER_END),
+            Some(false)
+        );
+        let tie = gamma_updown_event(
+            slug,
+            false,
+            None,
+            "[\"0.5\", \"0.5\"]",
+            Some(serde_json::json!({"finalPrice": 60480.5, "priceToBeat": 60480.5})),
+        );
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&tie, slug, AFTER_END),
+            Some(true)
+        );
+        // Before the window ends there is no answer, even if prices are present.
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&tie, slug, 1_796_097_600 + 60),
+            None
+        );
+    }
+
+    #[test]
+    fn gamma_updown_outcome_never_guesses() {
+        let slug = "btc-updown-1h-1796104800";
+        // Open market: live mid prices and only priceToBeat.
+        let open = gamma_updown_event(
+            slug,
+            false,
+            None,
+            "[\"0.53\", \"0.47\"]",
+            Some(serde_json::json!({"priceToBeat": 60370.88092021908})),
+        );
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&open, slug, AFTER_END),
+            None
+        );
+        // Closed but not resolved: outcome prices are not final.
+        let pending = gamma_updown_event(slug, true, Some("proposed"), "[\"1\", \"0\"]", None);
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&pending, slug, AFTER_END),
+            None
+        );
+        // Hit-price style Yes/No market is not an Up/Down market.
+        let mut yes_no = gamma_updown_event(slug, true, Some("resolved"), "[\"1\", \"0\"]", None);
+        yes_no["markets"][0]["outcomes"] = serde_json::json!("[\"Yes\", \"No\"]");
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&yes_no, slug, AFTER_END),
+            None
+        );
+        // Wrong market slug inside a multi-market event.
+        let mut multi = gamma_updown_event(slug, true, Some("resolved"), "[\"1\", \"0\"]", None);
+        let other = multi["markets"][0].clone();
+        multi["markets"].as_array_mut().unwrap().push(other);
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&multi, "eth-updown-1h-1", AFTER_END),
+            None
+        );
     }
 }

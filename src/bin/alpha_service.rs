@@ -2468,24 +2468,8 @@ fn h1_event_slug_candidates(
 }
 
 fn d1_period_bounds_for_timestamp(ts: i64) -> Option<(i64, i64)> {
-    use chrono::TimeZone;
-
-    let dt_utc = chrono::DateTime::<Utc>::from_timestamp(ts, 0)?;
-    let dt_et = dt_utc.with_timezone(&New_York);
-    let date = dt_et.date_naive();
-    let noon_today = New_York
-        .with_ymd_and_hms(date.year(), date.month(), date.day(), 12, 0, 0)
-        .single()?;
-    let open_et = if dt_et >= noon_today {
-        noon_today
-    } else {
-        noon_today - chrono::Duration::days(1)
-    };
-    let close_et = open_et + chrono::Duration::days(1);
-    Some((
-        open_et.with_timezone(&Utc).timestamp(),
-        close_et.with_timezone(&Utc).timestamp(),
-    ))
+    // Noon ET to noon ET on the next calendar day (23 h / 25 h on DST weekends).
+    polymarket_arbitrage_bot::strategy::d1_period_bounds_for_timestamp(ts)
 }
 
 fn d1_event_slug_candidates(symbol: &str, target_open_ts: u64) -> Vec<SlugCandidate> {

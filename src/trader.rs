@@ -15857,15 +15857,6 @@ impl Trader {
             .clamp(0, 3_600)
     }
 
-    fn token_symbol_for_type(token_type: &crate::detector::TokenType) -> &'static str {
-        match token_type {
-            crate::detector::TokenType::BtcUp | crate::detector::TokenType::BtcDown => "BTC",
-            crate::detector::TokenType::EthUp | crate::detector::TokenType::EthDown => "ETH",
-            crate::detector::TokenType::SolanaUp | crate::detector::TokenType::SolanaDown => "SOL",
-            crate::detector::TokenType::XrpUp | crate::detector::TokenType::XrpDown => "XRP",
-        }
-    }
-
     fn token_winner_from_up_move(token_type: &crate::detector::TokenType, up_wins: bool) -> bool {
         match token_type {
             crate::detector::TokenType::BtcUp
@@ -15960,23 +15951,59 @@ impl Trader {
             }
         }
 
-        if elapsed_after_close >= Self::settlement_proxy_inference_delay_sec() {
-            let symbol = Self::token_symbol_for_type(&trade.token_type);
-            if let Some(up_wins) = self
-                .api
-                .infer_updown_outcome_from_proxy_candle(
-                    symbol,
-                    trade.source_timeframe.as_str(),
-                    trade.market_timestamp,
-                )
-                .await?
-            {
-                let token_winner = Self::token_winner_from_up_move(&trade.token_type, up_wins);
-                return Ok((true, token_winner, "proxy_candle_inference"));
+        if elapsed_after_close >= Self::settlement_proxy_inference_delay_sec()
+            && Self::updown_settlement_fallback_allowed(trade, market.market_slug.as_str())
+        {
+            // Polymarket's own result (Gamma outcome prices or its published Chainlink
+            // start/final prices). No exchange candles: without an answer we keep waiting
+            // for the CLOB winner flags.
+            if let Some(trade_holds_up) = Self::trade_holds_up_outcome(&market, trade) {
+                if let Some(up_wins) = self
+                    .api
+                    .fetch_gamma_updown_outcome(market.market_slug.as_str())
+                    .await?
+                {
+                    return Ok((true, up_wins == trade_holds_up, "gamma_updown_result"));
+                }
             }
         }
 
         Ok((false, false, "unresolved"))
+    }
+
+    /// The Up/Down settlement fallback only applies to crypto Up/Down markets
+    /// (`<sym>-updown-<tf>-<ts>` or legacy `<asset>-up-or-down-...`). EVSnipe trades are
+    /// tagged "1d" but sit on hit-price markets, so they always wait for the CLOB winner.
+    fn updown_settlement_fallback_allowed(trade: &PendingTrade, market_slug: &str) -> bool {
+        if trade
+            .strategy_id
+            .trim()
+            .eq_ignore_ascii_case(crate::strategy::STRATEGY_ID_EVSNIPE_V1)
+        {
+            return false;
+        }
+        let slug = market_slug.trim().to_ascii_lowercase();
+        slug.contains("-updown-") || slug.contains("-up-or-down-")
+    }
+
+    /// Whether the trade's token is the market's "Up" outcome. Uses the CLOB outcome label
+    /// when the token is listed there, else the Up/Down token type recorded at entry.
+    fn trade_holds_up_outcome(market: &MarketDetails, trade: &PendingTrade) -> Option<bool> {
+        if let Some(token) = market
+            .tokens
+            .iter()
+            .find(|token| token.token_id == trade.token_id)
+        {
+            let outcome = token.outcome.trim();
+            if outcome.eq_ignore_ascii_case("up") {
+                return Some(true);
+            }
+            if outcome.eq_ignore_ascii_case("down") {
+                return Some(false);
+            }
+            return None;
+        }
+        Some(Self::token_winner_from_up_move(&trade.token_type, true))
     }
 
     /// Redeem tokens using trade data directly (avoids lookup issues).
@@ -17023,5 +17050,37 @@ mod tests {
         assert!(cond_a.contains("tok-up"));
         assert!(cond_a.contains("tok-down"));
         assert!(!seeded.contains_key("cond-b"));
+    }
+
+    #[test]
+    fn updown_settlement_fallback_only_covers_updown_markets() {
+        let premarket = tp_candidate_trade(
+            crate::strategy::STRATEGY_ID_PREMARKET_V1,
+            "1h",
+            1_796_097_600,
+        );
+        for slug in [
+            "btc-updown-1h-1796097600",
+            "eth-updown-4h-1796086800",
+            "hype-updown-1d-1796058000",
+            "bitcoin-up-or-down-august-6-2026-2pm-et",
+        ] {
+            assert!(
+                Trader::updown_settlement_fallback_allowed(&premarket, slug),
+                "{slug}"
+            );
+        }
+        assert!(!Trader::updown_settlement_fallback_allowed(
+            &premarket,
+            "will-bitcoin-hit-100k-in-december"
+        ));
+        assert!(!Trader::updown_settlement_fallback_allowed(&premarket, ""));
+
+        // EVSnipe hit-price trades are tagged "1d" and never use the Up/Down fallback.
+        let evsnipe = tp_candidate_trade(crate::strategy::STRATEGY_ID_EVSNIPE_V1, "1d", 1);
+        assert!(!Trader::updown_settlement_fallback_allowed(
+            &evsnipe,
+            "btc-updown-1d-1796058000"
+        ));
     }
 }

@@ -41,7 +41,6 @@ use polymarket_arbitrage_bot::endgame_cex_depth::{
 };
 use polymarket_arbitrage_bot::endgame_quote_cache::{EndgameQuoteCache, EndgameQuoteSource};
 use polymarket_arbitrage_bot::endgame_registry::EndgameRegistry;
-use polymarket_arbitrage_bot::endgame_rtds::{self, EndgameRtdsGuardDecision};
 use polymarket_arbitrage_bot::endgame_sweep;
 use polymarket_arbitrage_bot::entry_idempotency::{
     classify_entry_error, EnqueueDedupe, EntryIdempotencyConfig, EntryLogicalKey, EntryScopeKey,
@@ -8979,8 +8978,6 @@ async fn main() -> Result<()> {
         let endgame_quote_cache = EndgameQuoteCache::new();
         let endgame_cex_depth_cache = EndgameCexDepthCache::new();
         let endgame_cex_depth_cfg = EndgameCexDepthConfig::from_env();
-        let endgame_rtds_cfg = endgame_rtds::EndgameRtdsGuardConfig::from_env();
-        let endgame_rtds_states = endgame_rtds::new_rtds_price_states(endgame_symbols.as_slice());
         let endgame_cex_depth_timeframes = endgame_timeframes
             .iter()
             .map(|tf| tf.as_str().to_string())
@@ -8991,7 +8988,6 @@ async fn main() -> Result<()> {
             endgame_symbols.clone(),
             endgame_cex_depth_timeframes,
         );
-        endgame_rtds::spawn_rtds_chainlink_feed(endgame_rtds_states.clone(), endgame_rtds_cfg);
         if env_bool_named("EVPOLY_ENDGAME_PM_QUOTE_CACHE_ENABLE", true) {
             polymarket_ws_state.attach_endgame_quote_cache(endgame_quote_cache.clone());
         }
@@ -9011,8 +9007,6 @@ async fn main() -> Result<()> {
         let endgame_quote_cache_for_loop = endgame_quote_cache.clone();
         let endgame_cex_depth_cache_for_loop = endgame_cex_depth_cache.clone();
         let endgame_cex_depth_cfg_for_loop = endgame_cex_depth_cfg.clone();
-        let endgame_rtds_cfg_for_loop = endgame_rtds_cfg;
-        let endgame_rtds_states_for_loop = endgame_rtds_states.clone();
         tokio::spawn(async move {
             let safety_poll_ms = i64::try_from(endgame_cfg_for_loop.safety_poll_ms)
                 .unwrap_or(500)
@@ -9101,7 +9095,6 @@ async fn main() -> Result<()> {
                 divergence_reduced: bool,
                 divergence: Option<f64>,
                 cex_depth_decision: EndgameCexDepthDecision,
-                rtds_guard_decision: EndgameRtdsGuardDecision,
                 poly_mid_at_intent: Option<f64>,
                 best_bid: Option<f64>,
                 best_ask: Option<f64>,
@@ -9440,41 +9433,6 @@ async fn main() -> Result<()> {
                             ));
                             continue;
                         };
-                        let rtds_guard_decision = endgame_rtds::evaluate_rtds_guard(
-                            &endgame_rtds_cfg_for_loop,
-                            &endgame_rtds_states_for_loop,
-                            symbol.as_str(),
-                            timeframe.as_str(),
-                            market_open_ts,
-                            market_close_ts,
-                            i64::try_from(plan.tau_seconds).unwrap_or(i64::MAX),
-                            plan.direction.clone(),
-                            now_ms,
-                        );
-                        if let Some(rtds_skip_reason) = rtds_guard_decision.skip_reason {
-                            log_event(
-                                "endgame_skip_rtds_guard",
-                                json!({
-                                    "strategy_id": STRATEGY_ID_ENDGAME_SWEEP_V1,
-                                    "asset_symbol": symbol,
-                                    "market_key": symbol_market_key.as_str(),
-                                    "timeframe": timeframe.as_str(),
-                                    "market_open_ts": market_open_ts,
-                                    "tick_index": plan.tick_index,
-                                    "tau_seconds": plan.tau_seconds,
-                                    "direction": match plan.direction { Direction::Up => "UP", Direction::Down => "DOWN" },
-                                    "rtds_payload": rtds_guard_decision.payload.clone(),
-                                    "reason": rtds_skip_reason
-                                }),
-                            );
-                            processed_tick_slots.insert((
-                                symbol_market_key.clone(),
-                                timeframe,
-                                market_open_ts,
-                                due_tick_index,
-                            ));
-                            continue;
-                        }
                         let base_near_threshold_bps =
                             endgame_v1_near_base_skip_threshold_bps_for_tick(plan.tick_index);
                         let symbol_near_base_multiplier =
@@ -9484,8 +9442,7 @@ async fn main() -> Result<()> {
                                 plan.tick_index,
                                 symbol.as_str(),
                             );
-                        let effective_near_base_skip_bps = multiplied_near_threshold_bps
-                            + rtds_guard_decision.no_guard_extra_bps.max(0.0);
+                        let effective_near_base_skip_bps = multiplied_near_threshold_bps;
                         if let Some(distance_bps) = near_base_distance_bps(base_mid_cb, plan.mid_cb)
                         {
                             if distance_bps < effective_near_base_skip_bps {
@@ -9506,9 +9463,6 @@ async fn main() -> Result<()> {
                                         "base_threshold_bps": base_near_threshold_bps,
                                         "symbol_threshold_multiplier": symbol_near_base_multiplier,
                                         "multiplied_threshold_bps": multiplied_near_threshold_bps,
-                                        "rtds_no_guard_extra_bps": rtds_guard_decision.no_guard_extra_bps,
-                                        "rtds_guard_ready": rtds_guard_decision.ready,
-                                        "rtds_payload": rtds_guard_decision.payload.clone(),
                                         "reason": "near_base_proxy_bps"
                                     }),
                                 );
@@ -10198,7 +10152,6 @@ async fn main() -> Result<()> {
                                 divergence_reduced,
                                 divergence,
                                 cex_depth_decision,
-                                rtds_guard_decision: rtds_guard_decision.clone(),
                                 poly_mid_at_intent,
                                 best_bid,
                                 best_ask,
@@ -10285,7 +10238,6 @@ async fn main() -> Result<()> {
                         let divergence_reduced = selected.divergence_reduced;
                         let divergence = selected.divergence;
                         let cex_depth_decision = selected.cex_depth_decision.clone();
-                        let rtds_guard_decision = selected.rtds_guard_decision.clone();
                         let poly_mid_at_intent = selected.poly_mid_at_intent;
                         let min_order_size_usd = selected.min_order_size_usd;
                         let min_tick_size = selected.min_tick_size;
@@ -10634,22 +10586,6 @@ async fn main() -> Result<()> {
                             "cex_depth_payload".to_string(),
                             cex_depth_decision.payload.clone(),
                         );
-                        endgame_tick_payload.insert(
-                            "rtds_guard_enabled".to_string(),
-                            json!(rtds_guard_decision.enabled),
-                        );
-                        endgame_tick_payload.insert(
-                            "rtds_guard_ready".to_string(),
-                            json!(rtds_guard_decision.ready),
-                        );
-                        endgame_tick_payload.insert(
-                            "rtds_no_guard_extra_bps".to_string(),
-                            json!(rtds_guard_decision.no_guard_extra_bps),
-                        );
-                        endgame_tick_payload.insert(
-                            "rtds_guard_payload".to_string(),
-                            rtds_guard_decision.payload.clone(),
-                        );
                         endgame_tick_payload
                             .insert("poly_mid_at_intent".to_string(), json!(poly_mid_at_intent));
                         endgame_tick_payload
@@ -10813,9 +10749,6 @@ async fn main() -> Result<()> {
                                     "cex_depth_fail_open": cex_depth_decision.fail_open,
                                     "cex_depth_reduce_trigger_count": cex_depth_decision.reduce_trigger_count,
                                     "cex_depth_increase_trigger_count": cex_depth_decision.increase_trigger_count,
-                                    "rtds_guard_ready": rtds_guard_decision.ready,
-                                    "rtds_no_guard_extra_bps": rtds_guard_decision.no_guard_extra_bps,
-                                    "rtds_guard_payload": rtds_guard_decision.payload.clone(),
                                     "alpha_tick_offsets_ms": alpha_policy.tick_offsets_ms.clone(),
                                     "alpha_submit_proxy_max_age_ms": alpha_submit_proxy_max_age_ms,
                                     "alpha_source": alpha_policy.source.as_str(),
@@ -26069,24 +26002,8 @@ fn token_type_for_market_symbol(symbol: &str, direction: Direction) -> crate::de
 }
 
 fn d1_period_bounds_for_timestamp(ts: i64) -> Option<(i64, i64)> {
-    use chrono::TimeZone;
-
-    let dt_utc = chrono::DateTime::<Utc>::from_timestamp(ts, 0)?;
-    let dt_et = dt_utc.with_timezone(&New_York);
-    let date = dt_et.date_naive();
-    let noon_today = New_York
-        .with_ymd_and_hms(date.year(), date.month(), date.day(), 12, 0, 0)
-        .single()?;
-    let open_et = if dt_et >= noon_today {
-        noon_today
-    } else {
-        noon_today - chrono::Duration::days(1)
-    };
-    let close_et = open_et + chrono::Duration::days(1);
-    Some((
-        open_et.with_timezone(&Utc).timestamp(),
-        close_et.with_timezone(&Utc).timestamp(),
-    ))
+    // Noon ET to noon ET on the next calendar day (23 h / 25 h on DST weekends).
+    polymarket_arbitrage_bot::strategy::d1_period_bounds_for_timestamp(ts)
 }
 
 fn timeframe_slug_candidates(timeframe: Timeframe) -> &'static [&'static str] {
@@ -26125,10 +26042,22 @@ fn market_prewarm_horizon_periods(timeframe: Timeframe) -> u64 {
 }
 
 fn timeframe_open_ts_for_ahead(now_ts: u64, timeframe: Timeframe, periods_ahead: u64) -> u64 {
-    if timeframe == Timeframe::D1 {
-        if let Some((open_ts, close_ts)) = d1_period_bounds_for_timestamp(now_ts as i64) {
-            let period_secs = close_ts.saturating_sub(open_ts).max(1) as u64;
-            return (open_ts as u64).saturating_add(period_secs.saturating_mul(periods_ahead));
+    if matches!(timeframe, Timeframe::H4 | Timeframe::D1) {
+        // 4h and daily windows follow the ET wall clock, so step window by window
+        // instead of adding a fixed number of seconds.
+        if let Some((mut open_ts, mut close_ts)) =
+            timeframe.period_bounds_for_timestamp(now_ts as i64)
+        {
+            for _ in 0..periods_ahead {
+                match timeframe.period_bounds_for_timestamp(close_ts) {
+                    Some((next_open, next_close)) if next_open > open_ts => {
+                        open_ts = next_open;
+                        close_ts = next_close;
+                    }
+                    _ => break,
+                }
+            }
+            return open_ts.max(0) as u64;
         }
     }
     let period_secs = timeframe.duration_seconds().max(1) as u64;
@@ -27131,8 +27060,11 @@ async fn discover_market_for_timeframe_once(
 ) -> Option<DiscoveredBtcMarket> {
     let symbol_norm = normalize_market_symbol(symbol);
     let symbol_label = symbol_norm.as_str();
-    let target_open_ts = if timeframe == Timeframe::D1 {
-        d1_period_bounds_for_timestamp(target_open_ts as i64).map(|(open, _)| open.max(0) as u64)?
+    let target_open_ts = if matches!(timeframe, Timeframe::H4 | Timeframe::D1) {
+        // 4h windows start on ET 00/04/08/12/16/20 o'clock, daily windows at 12:00 ET.
+        timeframe
+            .period_bounds_for_timestamp(target_open_ts as i64)
+            .map(|(open, _)| open.max(0) as u64)?
     } else {
         let period_secs = timeframe.duration_seconds().max(1) as u64;
         (target_open_ts / period_secs) * period_secs
@@ -27147,64 +27079,41 @@ async fn discover_market_for_timeframe_once_local(
     target_open_ts: u64,
     symbol_label: &str,
 ) -> Option<DiscoveredBtcMarket> {
-    if timeframe == Timeframe::D1 {
-        let candidates = d1_event_slug_candidates(symbol_label, target_open_ts);
-        if !candidates.is_empty() {
-            for candidate in candidates {
-                let Ok(market) = api.get_market_by_slug(candidate.slug.as_str()).await else {
-                    continue;
-                };
-                if market.active
-                    && !market.closed
-                    && market
-                        .slug
-                        .trim()
-                        .eq_ignore_ascii_case(candidate.slug.as_str())
-                {
-                    return Some(DiscoveredBtcMarket {
-                        market,
-                        matched_open_ts: candidate.open_ts,
-                        matched_slug: candidate.slug,
-                        source: candidate.source,
-                    });
-                }
+    if matches!(timeframe, Timeframe::H1 | Timeframe::D1) {
+        // Exact-slug match only; unknown symbols get no candidates and find nothing.
+        let strict_match = timeframe != Timeframe::H1 || h1_discovery_strict_match_enabled();
+        let candidates = if timeframe == Timeframe::H1 {
+            h1_discovery_candidates(symbol_label, target_open_ts)
+        } else {
+            d1_discovery_candidates(symbol_label, target_open_ts)
+        };
+        for candidate in candidates {
+            if !h1_discovery_candidate_allowed_for_target(
+                candidate.open_ts,
+                target_open_ts,
+                strict_match,
+            ) {
+                continue;
             }
-            return None;
-        }
-    }
-
-    if timeframe == Timeframe::H1 {
-        let strict_match = h1_discovery_strict_match_enabled();
-        let candidates = h1_event_slug_candidates(symbol_label, target_open_ts);
-        if !candidates.is_empty() {
-            for candidate in candidates {
-                if !h1_discovery_candidate_allowed_for_target(
-                    candidate.open_ts,
-                    target_open_ts,
-                    strict_match,
-                ) {
-                    continue;
-                }
-                let Ok(market) = api.get_market_by_slug(candidate.slug.as_str()).await else {
-                    continue;
-                };
-                if market.active
-                    && !market.closed
-                    && market
-                        .slug
-                        .trim()
-                        .eq_ignore_ascii_case(candidate.slug.as_str())
-                {
-                    return Some(DiscoveredBtcMarket {
-                        market,
-                        matched_open_ts: candidate.open_ts,
-                        matched_slug: candidate.slug,
-                        source: candidate.source,
-                    });
-                }
+            let Ok(market) = api.get_market_by_slug(candidate.slug.as_str()).await else {
+                continue;
+            };
+            if market.active
+                && !market.closed
+                && market
+                    .slug
+                    .trim()
+                    .eq_ignore_ascii_case(candidate.slug.as_str())
+            {
+                return Some(DiscoveredBtcMarket {
+                    market,
+                    matched_open_ts: candidate.open_ts,
+                    matched_slug: candidate.slug,
+                    source: candidate.source,
+                });
             }
-            return None;
         }
+        return None;
     }
 
     let mut slugs = Vec::new();
@@ -27245,6 +27154,53 @@ fn h1_event_slug_asset_prefix(symbol: &str) -> Option<&'static str> {
         "HYPE" => Some("hype"),
         _ => None,
     }
+}
+
+/// Short slug prefix of the current Up/Down series (`<prefix>-updown-<tf>-<open ts>`),
+/// confirmed on Gamma for all seven symbols on 1 Dec 2026. None for unknown symbols, so
+/// they never fall back to the BTC market.
+fn updown_series_slug_prefix(symbol: &str) -> Option<&'static str> {
+    match normalize_market_symbol(symbol).as_str() {
+        "BTC" => Some("btc"),
+        "ETH" => Some("eth"),
+        "SOL" => Some("sol"),
+        "XRP" => Some("xrp"),
+        "DOGE" => Some("doge"),
+        "BNB" => Some("bnb"),
+        "HYPE" => Some("hype"),
+        _ => None,
+    }
+}
+
+fn updown_series_candidate(
+    symbol: &str,
+    tf_slug: &str,
+    target_open_ts: u64,
+) -> Option<H1DiscoveryCandidate> {
+    let prefix = updown_series_slug_prefix(symbol)?;
+    Some(H1DiscoveryCandidate {
+        slug: format!("{}-updown-{}-{}", prefix, tf_slug, target_open_ts),
+        open_ts: target_open_ts,
+        source: "target",
+    })
+}
+
+/// 1h discovery order: `<sym>-updown-1h-<hour start>` first, then the legacy
+/// `<asset>-up-or-down-<month>-<day>[-<year>]-<h>am|pm-et` slugs.
+fn h1_discovery_candidates(symbol: &str, target_open_ts: u64) -> Vec<H1DiscoveryCandidate> {
+    let mut out = Vec::new();
+    out.extend(updown_series_candidate(symbol, "1h", target_open_ts));
+    out.extend(h1_event_slug_candidates(symbol, target_open_ts));
+    out
+}
+
+/// Daily discovery order: `<sym>-updown-1d-<12:00 ET open>` first, then the legacy
+/// `<asset>-up-or-down-on-<close month>-<close day>` slug.
+fn d1_discovery_candidates(symbol: &str, target_open_ts: u64) -> Vec<H1DiscoveryCandidate> {
+    let mut out = Vec::new();
+    out.extend(updown_series_candidate(symbol, "1d", target_open_ts));
+    out.extend(d1_event_slug_candidates(symbol, target_open_ts));
+    out
 }
 
 fn d1_event_slug_candidates(symbol: &str, target_open_ts: u64) -> Vec<H1DiscoveryCandidate> {
@@ -30546,6 +30502,88 @@ mod tests {
         assert_eq!(
             d1_target_slug_for_open_ts_for_symbol("HYPE", target_open_ts).as_deref(),
             Some("hype-up-or-down-on-february-25")
+        );
+    }
+
+    #[test]
+    fn updown_series_slugs_come_first_with_legacy_fallback() {
+        // Live on Gamma 1 Dec 2026 for all seven symbols.
+        let h1_open = 1_796_104_800_u64; // 1 Dec 06:00Z = 01:00 EST
+        let d1_open = 1_796_058_000_u64; // 30 Nov 17:00Z = 12:00 EST
+        for (symbol, prefix) in [
+            ("BTC", "btc"),
+            ("ETH", "eth"),
+            ("SOL", "sol"),
+            ("XRP", "xrp"),
+            ("DOGE", "doge"),
+            ("BNB", "bnb"),
+            ("HYPE", "hype"),
+        ] {
+            let h1 = h1_discovery_candidates(symbol, h1_open);
+            assert_eq!(h1[0].slug, format!("{prefix}-updown-1h-{h1_open}"));
+            assert_eq!(h1[0].open_ts, h1_open);
+            assert_eq!(
+                h1[1].slug,
+                h1_target_slug_for_open_ts_for_symbol(symbol, h1_open).unwrap()
+            );
+            assert!(h1
+                .iter()
+                .all(|c| c.open_ts == h1_open || c.source != "target"));
+
+            let d1 = d1_discovery_candidates(symbol, d1_open);
+            assert_eq!(d1[0].slug, format!("{prefix}-updown-1d-{d1_open}"));
+            assert_eq!(d1[0].open_ts, d1_open);
+            assert_eq!(
+                d1[1].slug,
+                d1_target_slug_for_open_ts_for_symbol(symbol, d1_open).unwrap()
+            );
+            assert!(h1_market_slug_matches_target_open_ts(
+                h1[0].slug.as_str(),
+                h1_open
+            ));
+        }
+        assert_eq!(
+            d1_discovery_candidates("BTC", d1_open)[1].slug,
+            "bitcoin-up-or-down-on-december-1"
+        );
+        // Unknown symbols never fall back to the BTC market.
+        assert!(h1_discovery_candidates("ADA", h1_open).is_empty());
+        assert!(d1_discovery_candidates("ADA", d1_open).is_empty());
+    }
+
+    #[test]
+    fn h4_and_d1_open_timestamps_follow_the_et_wall_clock() {
+        // 1 Dec 2026 06:05Z (01:05 EST): current 4h window opened 05:00Z, daily 30 Nov 17:00Z.
+        let now_ts = 1_796_105_142_u64;
+        assert_eq!(
+            timeframe_open_ts_for_ahead(now_ts, Timeframe::H4, 0),
+            1_796_101_200
+        );
+        assert_eq!(
+            timeframe_open_ts_for_ahead(now_ts, Timeframe::H4, 1),
+            1_796_115_600
+        );
+        assert_eq!(
+            timeframe_open_ts_for_ahead(now_ts, Timeframe::D1, 0),
+            1_796_058_000
+        );
+        assert_eq!(
+            timeframe_open_ts_for_ahead(now_ts, Timeframe::D1, 1),
+            1_796_144_400
+        );
+        // Daily window that opens Sat 31 Oct 2026 noon EDT closes Sun 1 Nov noon EST (25 h).
+        assert_eq!(
+            d1_period_bounds_for_timestamp(1_793_462_400 + 60),
+            Some((1_793_462_400, 1_793_552_400))
+        );
+        assert_eq!(
+            timeframe_open_ts_for_ahead(1_793_462_400 + 60, Timeframe::D1, 1),
+            1_793_552_400
+        );
+        // Fixed windows are unchanged.
+        assert_eq!(
+            timeframe_open_ts_for_ahead(now_ts, Timeframe::H1, 1),
+            1_796_108_400
         );
     }
 

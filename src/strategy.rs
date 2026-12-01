@@ -95,6 +95,67 @@ impl Timeframe {
             Timeframe::D1 => 24 * 60 * 60,
         }
     }
+
+    /// UTC (open, close) of the Polymarket Up/Down window that contains `ts`.
+    /// 5m/15m/1h windows are fixed-length (ET offsets are whole hours, so UTC alignment
+    /// matches ET). 4h and daily windows follow the America/New_York wall clock and are
+    /// therefore not a fixed number of seconds on DST weekends.
+    pub fn period_bounds_for_timestamp(self, ts: i64) -> Option<(i64, i64)> {
+        match self {
+            Timeframe::H4 => h4_period_bounds_for_timestamp(ts),
+            Timeframe::D1 => d1_period_bounds_for_timestamp(ts),
+            _ => {
+                let d = self.duration_seconds();
+                let open = ts.div_euclid(d).checked_mul(d)?;
+                Some((open, open.checked_add(d)?))
+            }
+        }
+    }
+}
+
+fn et_wall_clock_ts(date: chrono::NaiveDate, hour: u32) -> Option<i64> {
+    use chrono::{Datelike, TimeZone};
+    // US DST switches at 02:00 local, so the 00/04/08/12/16/20 o'clock boundaries used
+    // here are never skipped or repeated and `single()` always resolves.
+    chrono_tz::America::New_York
+        .with_ymd_and_hms(date.year(), date.month(), date.day(), hour, 0, 0)
+        .single()
+        .map(|dt| dt.timestamp())
+}
+
+/// Polymarket 4h Up/Down windows start at 00:00, 04:00, ... 20:00 America/New_York
+/// (e.g. `btc-updown-4h-1796101200` = 1 Dec 2026 00:00 EST = 05:00Z).
+pub fn h4_period_bounds_for_timestamp(ts: i64) -> Option<(i64, i64)> {
+    use chrono::Timelike;
+    let dt_et = chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0)?
+        .with_timezone(&chrono_tz::America::New_York);
+    let date = dt_et.date_naive();
+    let block_hour = (dt_et.hour() / 4) * 4;
+    let open = et_wall_clock_ts(date, block_hour)?;
+    let close = if block_hour >= 20 {
+        et_wall_clock_ts(date.succ_opt()?, 0)?
+    } else {
+        et_wall_clock_ts(date, block_hour + 4)?
+    };
+    Some((open, close))
+}
+
+/// Polymarket daily Up/Down windows run from 12:00 PM ET to 12:00 PM ET on the next
+/// calendar day (e.g. `btc-updown-1d-1796058000` opens 30 Nov 2026 17:00Z). They last
+/// 23 h or 25 h on US DST weekends, so the close is never `open + 86_400`.
+pub fn d1_period_bounds_for_timestamp(ts: i64) -> Option<(i64, i64)> {
+    let dt_et = chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0)?
+        .with_timezone(&chrono_tz::America::New_York);
+    let date = dt_et.date_naive();
+    let open_date = if ts >= et_wall_clock_ts(date, 12)? {
+        date
+    } else {
+        date.pred_opt()?
+    };
+    Some((
+        et_wall_clock_ts(open_date, 12)?,
+        et_wall_clock_ts(open_date.succ_opt()?, 12)?,
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -542,5 +603,74 @@ mod retirement_tests {
         ] {
             assert!(ensure_strategy_entry_enabled(id).is_ok());
         }
+    }
+
+    // Noon ET timestamps (America/New_York): 2026-03-07 1772902800, 03-08 1772985600,
+    // 03-09 1773072000, 10-31 1793462400, 11-01 1793552400, 11-02 1793638800,
+    // 11-30 1796058000 (live slug btc-updown-1d-1796058000), 12-01 1796144400.
+    #[test]
+    fn d1_bounds_follow_noon_et_across_dst_weekends() {
+        let cases = [
+            // (now_ts, expected_open, expected_close)
+            (1_772_902_800 - 7_200, 1_772_816_400, 1_772_902_800), // 7 Mar 10:00 EST
+            (1_772_902_800 + 3_600, 1_772_902_800, 1_772_985_600), // 7 Mar 13:00 EST, 23 h
+            (1_772_985_600 - 7_200, 1_772_902_800, 1_772_985_600), // 8 Mar 10:00 EDT
+            (1_772_985_600 + 3_600, 1_772_985_600, 1_773_072_000), // 8 Mar 13:00 EDT, 24 h
+            (1_793_462_400 - 7_200, 1_793_376_000, 1_793_462_400), // 31 Oct 10:00 EDT
+            (1_793_462_400 + 3_600, 1_793_462_400, 1_793_552_400), // 31 Oct 13:00 EDT, 25 h
+            (1_793_552_400 - 7_200, 1_793_462_400, 1_793_552_400), // 1 Nov 10:00 EST
+            (1_793_552_400 + 3_600, 1_793_552_400, 1_793_638_800), // 1 Nov 13:00 EST, 24 h
+            (1_796_101_200, 1_796_058_000, 1_796_144_400),         // 1 Dec 00:00 EST
+            (1_796_058_000, 1_796_058_000, 1_796_144_400),         // exactly noon = open
+        ];
+        for (now_ts, open, close) in cases {
+            assert_eq!(
+                d1_period_bounds_for_timestamp(now_ts),
+                Some((open, close)),
+                "now_ts={now_ts}"
+            );
+            assert_eq!(
+                Timeframe::D1.period_bounds_for_timestamp(now_ts),
+                Some((open, close))
+            );
+        }
+    }
+
+    #[test]
+    fn h4_bounds_follow_et_wall_clock() {
+        // Live slugs: btc-updown-4h-1796086800 (30 Nov 20:00 EST = 01:00Z) and
+        // btc-updown-4h-1796101200 (1 Dec 00:00 EST = 05:00Z).
+        assert_eq!(
+            h4_period_bounds_for_timestamp(1_796_101_200 + 1_000),
+            Some((1_796_101_200, 1_796_115_600))
+        );
+        assert_eq!(
+            h4_period_bounds_for_timestamp(1_796_101_200 - 1),
+            Some((1_796_086_800, 1_796_101_200))
+        );
+        // Summer (EDT): ET 4h boundaries are UTC multiples of 4h.
+        assert_eq!(
+            h4_period_bounds_for_timestamp(1_782_878_400 + 60),
+            Some((1_782_878_400, 1_782_892_800))
+        );
+        assert_eq!(1_782_878_400 % 14_400, 0);
+        // DST nights: 8 Mar 00:00 EST -> 04:00 EDT is 3 h, 1 Nov 00:00 EDT -> 04:00 EST is 5 h.
+        assert_eq!(
+            h4_period_bounds_for_timestamp(1_772_946_000 + 7_000),
+            Some((1_772_946_000, 1_772_956_800))
+        );
+        assert_eq!(
+            h4_period_bounds_for_timestamp(1_793_505_600 + 16_000),
+            Some((1_793_505_600, 1_793_523_600))
+        );
+        // Fixed windows stay UTC-aligned.
+        assert_eq!(
+            Timeframe::H1.period_bounds_for_timestamp(1_796_104_800 + 59),
+            Some((1_796_104_800, 1_796_108_400))
+        );
+        assert_eq!(
+            Timeframe::M15.period_bounds_for_timestamp(1_796_102_100 + 1),
+            Some((1_796_102_100, 1_796_103_000))
+        );
     }
 }

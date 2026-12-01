@@ -215,7 +215,6 @@ pub fn spawn_pre_market_scheduler(
 
 fn premarket_set_for_slot(slot: i64, enabled_timeframes: &[Timeframe]) -> Vec<Timeframe> {
     let minute = slot.rem_euclid(60) as u32;
-    let hour = slot.div_euclid(60).rem_euclid(24) as u32;
 
     if simulation_all_timeframes_every_5m_enabled() {
         if minute % 5 == 1 {
@@ -225,7 +224,13 @@ fn premarket_set_for_slot(slot: i64, enabled_timeframes: &[Timeframe]) -> Vec<Ti
     }
 
     let candidates: &[Timeframe] = if minute == 56 {
-        if hour % 4 == 3 {
+        // 4h markets open on ET 00/04/08/12/16/20 o'clock, so check the coming hour
+        // against the ET wall clock instead of UTC hour % 4.
+        let next_hour_ts = slot.div_euclid(60).saturating_add(1).saturating_mul(3_600);
+        let h4_opens_next_hour = Timeframe::H4
+            .period_bounds_for_timestamp(next_hour_ts)
+            .is_some_and(|(open, _)| open == next_hour_ts);
+        if h4_opens_next_hour {
             &[Timeframe::H4, Timeframe::H1, Timeframe::M15, Timeframe::M5]
         } else {
             &[Timeframe::H1, Timeframe::M15, Timeframe::M5]
@@ -250,6 +255,11 @@ fn premarket_set_for_slot(slot: i64, enabled_timeframes: &[Timeframe]) -> Vec<Ti
 }
 
 fn next_market_open_ts(timeframe: Timeframe, now_ts: i64) -> i64 {
+    if timeframe == Timeframe::H4 {
+        if let Some((_, close)) = timeframe.period_bounds_for_timestamp(now_ts) {
+            return close;
+        }
+    }
     let d = timeframe.duration_seconds();
     ((now_ts / d) + 1) * d
 }
@@ -323,9 +333,23 @@ mod tests {
             let set = premarket_set_for_slot(slot, enabled.as_slice());
             assert_eq!(set, vec![Timeframe::H1]);
 
-            let slot = (3 * 60 + 56) as i64;
+            // 1 Dec 2026 04:56Z: the next hour (05:00Z) is 00:00 EST, a 4h open
+            // (live slug btc-updown-4h-1796101200).
+            let slot = (1_796_101_200_i64 - 240) / 60;
             let set = premarket_set_for_slot(slot, enabled.as_slice());
             assert_eq!(set, vec![Timeframe::H4]);
+            assert_eq!(next_market_open_ts(Timeframe::H4, slot * 60), 1_796_101_200);
+
+            // 1 Dec 2026 03:56Z: 04:00Z is 23:00 EST, not a 4h open in winter.
+            let slot = (1_796_097_600_i64 - 240) / 60;
+            let set = premarket_set_for_slot(slot, enabled.as_slice());
+            assert_eq!(set, vec![Timeframe::H1]);
+
+            // 1 Jul 2026 03:56Z: 04:00Z is 00:00 EDT, a 4h open in summer.
+            let slot = (1_782_878_400_i64 - 240) / 60;
+            let set = premarket_set_for_slot(slot, enabled.as_slice());
+            assert_eq!(set, vec![Timeframe::H4]);
+            assert_eq!(next_market_open_ts(Timeframe::H4, slot * 60), 1_782_878_400);
 
             let slot = 6_i64;
             let set = premarket_set_for_slot(slot, enabled.as_slice());

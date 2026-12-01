@@ -5,6 +5,7 @@
 )]
 
 mod common;
+mod protocol_v2;
 
 use std::str::FromStr as _;
 

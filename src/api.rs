@@ -2013,7 +2013,7 @@ impl PolymarketApi {
         if body.bytes().any(|b| b.is_ascii_uppercase())
             && body.bytes().any(|b| b.is_ascii_lowercase())
         {
-            return AlloyAddress::parse_checksummed(trimmed, None).map_err(|_| {
+            return AlloyAddress::parse_checksummed(format!("0x{body}"), None).map_err(|_| {
                 anyhow::anyhow!("{label} checksum does not match (check it for a typo)")
             });
         }
@@ -10180,7 +10180,7 @@ impl PolymarketApi {
         }
         if conditions
             .iter()
-            .all(|item| Self::skip_v2_redeem_target(item.condition_id.as_str(), &[]))
+            .any(|item| Self::skip_v2_redeem_target(item.condition_id.as_str(), &[]))
         {
             anyhow::bail!("V2 position left to Polymarket auto-redemption");
         }
@@ -10193,7 +10193,6 @@ impl PolymarketApi {
             if normalized.is_empty()
                 || !item.pair_shares.is_finite()
                 || item.pair_shares <= 0.0
-                || Self::skip_v2_redeem_target(normalized.as_str(), &[])
                 || !seen.insert(normalized.clone())
             {
                 continue;
@@ -10563,6 +10562,10 @@ mod tests {
                 "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
             ),
             (
+                "5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+                "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+            ),
+            (
                 "0x5AAEB6053F3E94C9B9A09F33669435E7EF1BEAED",
                 "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
             ),
@@ -10585,11 +10588,13 @@ mod tests {
         }
 
         let bad = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAec";
-        let error = PolymarketApi::parse_configured_wallet_address(bad, "wallet").unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "wallet checksum does not match (check it for a typo)"
-        );
+        for raw in [bad, &bad[2..]] {
+            let error = PolymarketApi::parse_configured_wallet_address(raw, "wallet").unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "wallet checksum does not match (check it for a typo)"
+            );
+        }
 
         // Proxy/Safe addresses also accept lowercase input.
         let proxy = PolymarketApi::new(

@@ -118,6 +118,7 @@ pub struct Trader {
     config: TradingConfig,
     simulation_mode: bool,
     total_profit: Arc<Mutex<f64>>,
+    booked_market_close_exits: Mutex<HashSet<String>>,
     trades_executed: Arc<Mutex<u64>>,
     pending_trades: Arc<Mutex<HashMap<String, PendingTrade>>>, // Key: period_timestamp
     tracking_db: Option<Arc<TrackingDb>>,                      // Optional SQLite tracker
@@ -494,6 +495,7 @@ impl Trader {
             config,
             simulation_mode,
             total_profit: Arc::new(Mutex::new(0.0)),
+            booked_market_close_exits: Mutex::new(HashSet::new()),
             trades_executed: Arc::new(Mutex::new(0)),
             pending_trades,
             tracking_db,
@@ -5046,6 +5048,11 @@ impl Trader {
 
             let source_timeframe = Self::normalize_timeframe_label(Some(row.timeframe.as_str()));
             let restored_strategy_id = Self::normalize_strategy_id(Some(row.strategy_id.as_str()));
+            let end_timestamp = if restored_strategy_id == crate::strategy::STRATEGY_ID_EVSNIPE_V1 {
+                row.period_timestamp
+            } else {
+                Self::estimate_end_timestamp(row.period_timestamp, source_timeframe.as_str())
+            };
             let purchase_price = row.price.filter(|p| *p > 0.0).unwrap_or(0.5);
             let investment_amount = row
                 .notional_usd
@@ -5067,10 +5074,7 @@ impl Trader {
                 strategy_id: restored_strategy_id.clone(),
                 entry_mode: EntryExecutionMode::Restored.as_str().to_string(),
                 order_id: Some(synthetic_order_id.clone()),
-                end_timestamp: Some(Self::estimate_end_timestamp(
-                    row.period_timestamp,
-                    source_timeframe.as_str(),
-                )),
+                end_timestamp: Some(end_timestamp),
                 sold: false,
                 confirmed_balance: if skip_balance_check {
                     None
@@ -13182,22 +13186,25 @@ impl Trader {
                 let mut settled_units = trade.units;
                 let mut total_cost = trade.units * trade.purchase_price;
                 if let Some(db) = self.tracking_db.as_ref() {
-                    let open_basis = db.position_open_basis_for_scope(
-                        &trade.strategy_id,
-                        &trade.source_timeframe,
-                        trade.market_timestamp,
-                        &trade.token_id,
-                    );
                     match db.market_close_exit_basis_for_key(&market_close_exit_key) {
                         // A prior settlement consumed the open units. Redemption still uses its booked basis.
                         Ok(Some(basis)) => {
                             exit_already_recorded = true;
                             (settled_units, total_cost) = basis;
                         }
-                        Ok(None) => match open_basis {
-                            Ok(Some((units, _, true)))
-                                if units <= Self::redemption_balance_epsilon_shares() =>
+                        Ok(None) => match db.position_open_basis_for_scope(
+                            &trade.strategy_id,
+                            &trade.source_timeframe,
+                            trade.market_timestamp,
+                            &trade.token_id,
+                        ) {
+                            Ok(Some((units, cost, true)))
+                                if units > Self::redemption_balance_epsilon_shares() =>
                             {
+                                settled_units = units;
+                                total_cost = cost;
+                            }
+                            Ok(Some((_, _, true))) if balance_zero => {
                                 self.update_redemption_tracking_state(
                                     &trade,
                                     "not_required",
@@ -13211,20 +13218,22 @@ impl Trader {
                                 successful_conditions = successful_conditions.saturating_add(1);
                                 continue;
                             }
-                            Ok(Some((units, cost, true))) => {
-                                settled_units = units;
-                                total_cost = cost;
-                            }
                             Ok(_) => {}
-                            Err(e) => warn!(
-                                "Failed to load open position basis for {}: {}",
-                                market_close_exit_key, e
-                            ),
+                            Err(e) => {
+                                warn!(
+                                    "Failed to load open position basis for {}: {}; deferring settlement",
+                                    market_close_exit_key, e
+                                );
+                                continue;
+                            }
                         },
-                        Err(e) => warn!(
-                            "Failed to check existing market-close EXIT event key={}: {}",
-                            market_close_exit_key, e
-                        ),
+                        Err(e) => {
+                            warn!(
+                                "Failed to check existing market-close EXIT event key={}: {}; deferring settlement",
+                                market_close_exit_key, e
+                            );
+                            continue;
+                        }
                     }
                 }
                 let total_value = settled_units * token_value;
@@ -13245,10 +13254,12 @@ impl Trader {
 
                 // Accounting is settlement-first: once market resolution is known, emit EXIT
                 // regardless of redemption submit outcome. Redemption remains an operational step.
-                if !exit_already_recorded {
+                let mut booked_exits = self.booked_market_close_exits.lock().await;
+                if !exit_already_recorded && !booked_exits.contains(&market_close_exit_key) {
+                    let mut total = self.total_profit.lock().await;
                     self.record_trade_event_required_strategy(
                         trade.strategy_id.as_str(),
-                        Some(market_close_exit_key),
+                        Some(market_close_exit_key.clone()),
                         trade.market_timestamp,
                         Some(trade.source_timeframe.as_str()),
                         Some(trade.condition_id.clone()),
@@ -13262,10 +13273,10 @@ impl Trader {
                         Some(profit),
                         Some("production_market_close".to_string()),
                     );
-                    let mut total = self.total_profit.lock().await;
                     *total += profit;
-                    drop(total);
+                    booked_exits.insert(market_close_exit_key);
                 }
+                drop(booked_exits);
 
                 let redeemable_live_api =
                     api_redeemable_condition_ids.contains(&trade.condition_id);

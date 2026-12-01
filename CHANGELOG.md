@@ -7,10 +7,11 @@
 - At startup the bot sets missing trading approvals and checks them again. A Deposit Wallet uses one gasless WALLET batch, a Proxy or Safe uses one gasless relayer request, and an EOA sends direct transactions. Without a relayer key or enough POL, the bot warns and trades wherever approvals exist. `EVPOLY_AUTO_APPROVE=false` runs the check only. Each sent approval is logged as `wallet_approval_sent`.
 - Startup now approves the standard CtfCollateralAdapter on Conditional Tokens and Polymarket's AutoRedeemer on both Conditional Tokens and PositionManager.
 - `/manual/auto-redeem` checks and toggles the AutoRedeemer on both contracts. It reports enabled only when both approvals are set.
-- Standard V1 merges and redemptions now pay pUSD through CtfCollateralAdapter. A failed market lookup stops a single submission and leaves that condition out of a batch.
-- The wallet check accepts a pUSD allowance once it reaches half the maximum integer allowance, rounded down. Before sending approvals, an EOA tries another RPC if a gas estimate, fee estimate or balance read fails or times out. All sends and receipts use the RPC that passed those checks.
+- Standard V1 merges and redemptions now pay pUSD through CtfCollateralAdapter. A failed market lookup stops a single submission and refuses a batch merge. The sweep then merges per condition.
+- The approval check counts a pUSD allowance only when it is effectively unlimited. Before sending approvals, an EOA tries another RPC if a gas estimate, fee estimate or balance read fails or times out. All sends and receipts use the RPC that passed those checks.
 - Relayer requests from the same bot share a nonce lock through confirmation. Mixed-case wallet addresses require a valid checksum, and `--wallet-check` rejects a deposit wallet address that matches its signer.
 - Portfolio sync and the sell monitor keep held positions on ended markets for settlement when their balance reads zero. Settlement books the market result for only the units still open.
+- Only executed sells change a position's open units; force-close and distribution-exit signal events no longer count the same fill again.
 - Polymarket's AutoRedeemer collects V2 winnings. A V2 winner stays pending when its wallet lacks AutoRedeemer approval. V2 token IDs are matched numerically against the CLOB market, and an unlisted token stays unresolved.
 - Wallet position scans request 1,000 rows per page from Polymarket Data API v2. Premarket take-profit requests positions for the one condition it needs.
 - WebSocket subscriptions use Eastern Time for the previous, current and next four-hour Up/Down windows. MM Sport holder analysis skips exit timing when the market end date has no time of day.

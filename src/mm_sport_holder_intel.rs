@@ -645,6 +645,7 @@ pub async fn fetch_wallet_profile(
 
     let mut sample_count_7d = 0usize;
     let mut sample_count_30d = 0usize;
+    let mut timing_sample_count = 0usize;
     let mut settle_count = 0usize;
     let mut pre_halt_count = 0usize;
     let mut exit_window_count = 0usize;
@@ -671,6 +672,7 @@ pub async fn fetch_wallet_profile(
             sports_closed_7d.insert(condition_id.clone());
         }
         if let Some(offset_hours) = closed_position_offset_hours(row) {
+            timing_sample_count = timing_sample_count.saturating_add(1);
             if offset_hours <= 0.25 {
                 settle_count = settle_count.saturating_add(1);
             } else if offset_hours > 0.0 && offset_hours <= EXIT_WINDOW_HOURS {
@@ -681,29 +683,29 @@ pub async fn fetch_wallet_profile(
         }
     }
 
-    let sample_count_base = sample_count_30d.max(1) as f64;
+    let sample_count_base = timing_sample_count.max(1) as f64;
     let sell_trade_rate_30d = if trade_stats.buy_count_30d + trade_stats.sell_count_30d > 0 {
         trade_stats.sell_count_30d as f64
             / (trade_stats.buy_count_30d + trade_stats.sell_count_30d) as f64
     } else {
         0.0
     };
-    let hold_to_settle_rate = if sample_count_30d > 0 {
+    let hold_to_settle_rate = if timing_sample_count > 0 {
         settle_count as f64 / sample_count_base
     } else {
         0.0
     };
-    let mut pre_halt_sell_rate = if sample_count_30d > 0 {
+    let mut pre_halt_sell_rate = if timing_sample_count > 0 {
         pre_halt_count as f64 / sample_count_base
     } else {
         0.0
     };
-    let mut exit_window_sell_rate = if sample_count_30d > 0 {
+    let mut exit_window_sell_rate = if timing_sample_count > 0 {
         exit_window_count as f64 / sample_count_base
     } else {
         0.0
     };
-    if sample_count_30d == 0 && (trade_stats.buy_count_30d + trade_stats.sell_count_30d) >= 20 {
+    if timing_sample_count == 0 && (trade_stats.buy_count_30d + trade_stats.sell_count_30d) >= 20 {
         pre_halt_sell_rate = (sell_trade_rate_30d * 0.25).clamp(0.0, 0.35);
         exit_window_sell_rate = (sell_trade_rate_30d * 0.15).clamp(0.0, 0.20);
     }
@@ -712,8 +714,8 @@ pub async fn fetch_wallet_profile(
     } else {
         0.0
     };
-    let confidence = if sample_count_30d > 0 {
-        (sample_count_30d as f64 / 8.0).clamp(0.25, 1.0)
+    let confidence = if timing_sample_count > 0 {
+        (timing_sample_count as f64 / 8.0).clamp(0.25, 1.0)
     } else if !trade_stats.unique_conditions_30d.is_empty() {
         (trade_stats.unique_conditions_30d.len() as f64 / 12.0).clamp(0.15, 0.6)
     } else {

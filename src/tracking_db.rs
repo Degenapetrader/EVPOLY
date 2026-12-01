@@ -3281,13 +3281,10 @@ ON CONFLICT(position_key) DO UPDATE SET
             side.as_str(),
             ts_ms,
         )?;
-    } else if event_type == "EXIT"
-        || event_type == "EXIT_SIGNAL"
-        || event_type == "DISTRIBUTION_EXIT_FILLED"
-    {
+    } else if event_type == "EXIT" {
         let exit_units = event.units.unwrap_or(0.0).max(0.0);
         let exit_notional_usd = event.notional_usd.unwrap_or(0.0).max(0.0);
-        let market_close = event_type == "EXIT" && is_market_close_reason(event.reason.as_deref());
+        let market_close = is_market_close_reason(event.reason.as_deref());
         // Market-close P&L is applied below using the settled units' cost basis.
         let exit_pnl = if market_close {
             0.0
@@ -3428,7 +3425,7 @@ WHERE position_key=?1
                 ],
             )?;
         }
-    } else {
+    } else if event_type != "EXIT_SIGNAL" && event_type != "DISTRIBUTION_EXIT_FILLED" {
         return Ok(());
     }
 
@@ -15631,7 +15628,8 @@ WHERE strategy_id=?1 AND timeframe='5m' AND period_timestamp=?2 AND token_id='to
         let partial_exit = TradeEventRecord {
             event_key: Some("tp".into()),
             ts_ms: 2,
-            event_type: "EXIT_SIGNAL".into(),
+            event_type: "EXIT".into(),
+            reason: Some("profit_target".into()),
             side: Some("SELL".into()),
             price: Some(0.875),
             units: Some(4.0),
@@ -15640,6 +15638,12 @@ WHERE strategy_id=?1 AND timeframe='5m' AND period_timestamp=?2 AND token_id='to
             ..entry
         };
         db.record_trade_event(&partial_exit)?;
+        assert_eq!(open_basis()?, Some((8.0, 5.0, true)));
+        db.record_trade_event(&TradeEventRecord {
+            event_key: Some("tp_signal".into()),
+            event_type: "EXIT_SIGNAL".into(),
+            ..partial_exit.clone()
+        })?;
         assert_eq!(open_basis()?, Some((8.0, 5.0, true)));
         let close = TradeEventRecord {
             event_key: Some("close".into()),

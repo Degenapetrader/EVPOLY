@@ -102,12 +102,15 @@ impl std::fmt::Display for GammaIdsRejected {
 
 /// Polymarket contracts a trading wallet must approve before it can trade CTF and Protocol V2
 /// markets (docs.polymarket.com/trading/wallets-auth.md, approvals; resources/contracts.md).
-/// The runtime only READS these approvals; it never sends a V2 approval transaction.
+/// At startup the bot sends any missing approval itself (EVPOLY_AUTO_APPROVE, default on).
 const POLYMARKET_POSITION_MANAGER_ADDRESS: &str = "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF";
-/// The approvals list on wallets-auth.md names Neg Risk Adapter 0xd91E...; the CLOB v1 Neg Risk
-/// Adapter deprecation note names NegRiskCtfCollateralAdapter 0xadA2... (defined below). Either
-/// one satisfies the adapter approval until the docs agree.
+/// The approvals list on wallets-auth.md names Neg Risk Adapter 0xd91E...; neg-risk merge and
+/// redeem (trading/positions/manage.md) go through NegRiskCtfCollateralAdapter 0xadA2... (defined
+/// below). Wallets set up on polymarket.com hold pUSD and Conditional Tokens approvals for BOTH
+/// (read-only eth_call survey, 1 Dec 2026), so both are required and both are approved.
 const WALLET_APPROVAL_RPC_CALL_TIMEOUT: Duration = Duration::from_secs(8);
+/// Wait for one direct (EOA) approval transaction to be mined.
+const WALLET_APPROVAL_EOA_RECEIPT_TIMEOUT: Duration = Duration::from_secs(180);
 const POLYMARKET_PUSD_COLLATERAL_ADDRESS: &str = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB";
 /// Bridged USDC.e: the collateral of standard CTF positions and the only CollateralOnramp asset.
 const POLYMARKET_USDCE_COLLATERAL_ADDRESS: &str = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174";
@@ -149,7 +152,6 @@ const DATA_API_V2_ACTIVITY_V1_ALIASES: &[(&str, &str)] = &[
     ("event_slug", "eventSlug"),
     ("profile_image", "profileImage"),
 ];
-const DEPOSIT_WALLET_APPROVALS_CHECK_ONLY: &str = "Deposit wallet (POLY_SIGNATURE_TYPE=3) approvals are check-only: EVPOLY never sends approval transactions for it. Finish the approval prompts on polymarket.com, then check again.";
 const USDC_BALANCE_CACHE_HIT_TTL_MS: i64 = 60_000;
 const USDC_BALANCE_CACHE_FALLBACK_TTL_MS: i64 = 180_000;
 const USDC_BALANCE_ALLOWANCE_UPDATE_TTL_MS: i64 = 30_000;
@@ -640,17 +642,49 @@ struct GammaRewardAccumulator {
     max_rate_per_day: f64,
 }
 
-/// One approval a trading wallet needs before it can trade; any one of `spenders` satisfies it.
+/// One approval a trading wallet needs before it can trade; every one of `spenders` must hold it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalletApprovalRequirement {
     /// Name reported in `missing` lists, e.g. "pUSD allowance: Polymarket V2 Exchange".
     pub name: &'static str,
+    /// Short name of `token`, e.g. "pUSD", used in sent-approval logs.
+    pub token_name: &'static str,
     /// The token contract that holds the approval (pUSD, Conditional Tokens, PositionManager).
     pub token: AlloyAddress,
     /// true: ERC-1155 `isApprovedForAll(wallet, spender)`; false: ERC-20
     /// `allowance(wallet, spender) > 0`.
     pub operator_approval: bool,
-    pub spenders: Vec<AlloyAddress>,
+    /// (contract name, address) of each spender/operator.
+    pub spenders: Vec<(&'static str, AlloyAddress)>,
+}
+
+/// One missing approval as a call on the token contract: ERC-20 `approve(spender, max)` or
+/// ERC-1155 `setApprovalForAll(operator, true)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletApprovalCall {
+    /// The `WalletApprovalRequirement::name` this call satisfies.
+    pub requirement: &'static str,
+    pub token_name: &'static str,
+    pub token: AlloyAddress,
+    pub spender_name: &'static str,
+    pub spender: AlloyAddress,
+    pub operator_approval: bool,
+}
+
+impl WalletApprovalCall {
+    /// "pUSD -> Polymarket V2 Exchange", "Conditional Tokens -> NegRiskCtfCollateralAdapter", ...
+    pub fn contract_label(&self) -> String {
+        format!("{} -> {}", self.token_name, self.spender_name)
+    }
+
+    /// Hex calldata sent to `token`.
+    pub fn call_data(&self) -> String {
+        if self.operator_approval {
+            PolymarketApi::encode_set_approval_for_all_call_data(self.spender, true)
+        } else {
+            PolymarketApi::encode_erc20_approve_call_data(self.spender, U256::MAX)
+        }
+    }
 }
 
 /// Result of the read-only wallet approval check.
@@ -660,12 +694,84 @@ pub struct WalletApprovalStatus {
     pub account: String,
     /// Names of the approvals that are missing; empty when the setup is complete.
     pub missing: Vec<String>,
+    /// Each missing (token, spender) approval, in requirement order: what auto-approve sends.
+    pub missing_calls: Vec<WalletApprovalCall>,
 }
 
 impl WalletApprovalStatus {
     pub fn complete(&self) -> bool {
-        self.missing.is_empty()
+        self.missing.is_empty() && self.missing_calls.is_empty()
     }
+}
+
+/// How the bot sends approvals for a wallet type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalletApprovalRoute {
+    /// Deposit Wallet (type 3): one signed relayer WALLET batch.
+    RelayerWalletBatch,
+    /// Proxy wallet (type 1): one relayer PROXY request.
+    RelayerProxy,
+    /// Safe wallet (type 2): one relayer SAFE (MultiSend) request.
+    RelayerSafe,
+    /// EOA (type 0): one direct transaction per approval, gas paid in POL by the signer.
+    DirectEoa,
+}
+
+impl WalletApprovalRoute {
+    /// Route for a `PolymarketApi::wallet_type_label`; None for an unknown wallet type.
+    pub fn for_wallet_type(wallet_type: &str) -> Option<Self> {
+        match wallet_type {
+            "deposit" => Some(Self::RelayerWalletBatch),
+            "proxy" => Some(Self::RelayerProxy),
+            "safe" => Some(Self::RelayerSafe),
+            "eoa" => Some(Self::DirectEoa),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RelayerWalletBatch => "relayer_wallet_batch",
+            Self::RelayerProxy => "relayer_proxy",
+            Self::RelayerSafe => "relayer_safe",
+            Self::DirectEoa => "direct_eoa",
+        }
+    }
+
+    /// Smart wallets submit through the Polymarket relayer, which needs the user's Relayer API
+    /// key (RELAYER_API_KEY + RELAYER_API_KEY_ADDRESS).
+    pub fn needs_relayer_key(self) -> bool {
+        !matches!(self, Self::DirectEoa)
+    }
+}
+
+/// What the startup wallet setup does with a completed approval check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WalletSetupPlan {
+    /// Every approval is in place: nothing is sent.
+    Complete,
+    /// EVPOLY_AUTO_APPROVE=false: report the missing approvals only.
+    CheckOnly,
+    /// A Proxy/Safe/Deposit wallet without a relayer key: report, send nothing.
+    MissingRelayerKey,
+    /// Unknown wallet type: report, send nothing.
+    Unsupported,
+    /// Send exactly these calls over `route`.
+    Send {
+        route: WalletApprovalRoute,
+        calls: Vec<WalletApprovalCall>,
+    },
+}
+
+/// Outcome of sending missing approvals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WalletApprovalSendOutcome {
+    Sent,
+    /// EOA without enough POL for the approval gas; nothing was sent.
+    InsufficientGas {
+        balance_wei: U256,
+        needed_wei: U256,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -3628,59 +3734,104 @@ impl PolymarketApi {
         Ok((deduped, fetch_report))
     }
 
-    /// Load current reward configs from the CLOB rewards API.
+    /// Load current reward configs from the CLOB rewards API, walking every page
+    /// (`next_cursor`; 500 rows per page, 18 pages on 1 Dec 2026; the last page answers
+    /// `next_cursor: "LTE="`). A failed page fails the whole read.
     pub async fn get_current_rewards_markets_api(
         &self,
         sponsored: bool,
     ) -> Result<Vec<RewardsMarketEntry>> {
-        let url = "https://clob.polymarket.com/rewards/markets/current";
-        let sponsored_value = if sponsored { "true" } else { "false" };
-        let response = self
-            .send_readonly_get_with_proxy_fallback(|client| {
-                client
-                    .get(url)
-                    .header("User-Agent", "Mozilla/5.0 EVPoly")
-                    .query(&[("sponsored", sponsored_value)])
-            })
-            .await
-            .context("Failed to fetch CLOB current rewards markets")?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .context("Failed to read CLOB current rewards body")?;
-        if !status.is_success() {
-            anyhow::bail!(
-                "Failed to fetch CLOB current rewards markets (status {}): {}",
-                status,
-                body
-            );
-        }
-        let payload: Value = serde_json::from_str(&body)
-            .with_context(|| format!("Failed to parse CLOB current rewards body: {}", body))?;
-        let rows = payload
-            .as_array()
-            .cloned()
-            .or_else(|| payload.get("data").and_then(Value::as_array).cloned())
-            .or_else(|| payload.get("markets").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
+        self.get_current_rewards_markets_api_at(
+            "https://clob.polymarket.com/rewards/markets/current",
+            sponsored,
+        )
+        .await
+    }
 
+    async fn get_current_rewards_markets_api_at(
+        &self,
+        url: &str,
+        sponsored: bool,
+    ) -> Result<Vec<RewardsMarketEntry>> {
+        const MAX_PAGES: usize = 200;
+        let sponsored_value = if sponsored { "true" } else { "false" };
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for row in rows {
-            let Some(entry) = rewards_market_entry_from_value(&row) else {
-                continue;
-            };
-            let key = if !entry.condition_id.trim().is_empty() {
-                entry.condition_id.trim().to_ascii_lowercase()
-            } else {
-                entry.market_slug.trim().to_ascii_lowercase()
-            };
-            if key.is_empty() || !seen.insert(key) {
-                continue;
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        for _ in 0..MAX_PAGES {
+            let response = self
+                .send_readonly_get_with_proxy_fallback(|client| {
+                    let request = client
+                        .get(url)
+                        .header("User-Agent", "Mozilla/5.0 EVPoly")
+                        .query(&[("sponsored", sponsored_value)]);
+                    match cursor.as_deref() {
+                        Some(cursor) => request.query(&[("next_cursor", cursor)]),
+                        None => request,
+                    }
+                })
+                .await
+                .context("Failed to fetch CLOB current rewards markets")?;
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .context("Failed to read CLOB current rewards body")?;
+            if !status.is_success() {
+                anyhow::bail!(
+                    "Failed to fetch CLOB current rewards markets (status {}): {}",
+                    status,
+                    body
+                );
             }
-            out.push(entry);
+            let payload: Value = serde_json::from_str(&body)
+                .with_context(|| format!("Failed to parse CLOB current rewards body: {}", body))?;
+            let rows = payload
+                .as_array()
+                .cloned()
+                .or_else(|| payload.get("data").and_then(Value::as_array).cloned())
+                .or_else(|| payload.get("markets").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+
+            for row in rows {
+                let Some(entry) = rewards_market_entry_from_value(&row) else {
+                    continue;
+                };
+                let key = if !entry.condition_id.trim().is_empty() {
+                    entry.condition_id.trim().to_ascii_lowercase()
+                } else {
+                    entry.market_slug.trim().to_ascii_lowercase()
+                };
+                if key.is_empty() || !seen.insert(key) {
+                    continue;
+                }
+                out.push(entry);
+            }
+
+            let next = payload
+                .get("next_cursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && *v != "LTE=" && *v != "null");
+            let Some(next) = next else {
+                return Ok(out);
+            };
+            if !seen_cursors.insert(next.to_string()) {
+                warn!(
+                    "CLOB current rewards repeated cursor {}; using {} rows",
+                    next,
+                    out.len()
+                );
+                return Ok(out);
+            }
+            cursor = Some(next.to_string());
         }
+        warn!(
+            "CLOB current rewards exceeded {} pages; using {} rows",
+            MAX_PAGES,
+            out.len()
+        );
         Ok(out)
     }
 
@@ -3789,8 +3940,11 @@ impl PolymarketApi {
                 params.push(("after_cursor".to_string(), cursor.clone()));
             }
 
+            // Without `version` Gamma lists only CTF (v1) markets; V2 reward markets need both.
             let response = self
-                .send_readonly_get_with_proxy_fallback(|client| client.get(&url).query(&params))
+                .send_readonly_get_with_proxy_fallback(|client| {
+                    client.get(&url).query(&params).query(&GAMMA_ALL_VERSIONS)
+                })
                 .await
                 .context("Failed to fetch Gamma reward markets via keyset")?;
             let status = response.status();
@@ -8072,13 +8226,10 @@ impl PolymarketApi {
         &self,
         enabled: bool,
     ) -> Result<AutoRedeemApprovalStatus> {
-        if self.signature_type == Some(3) {
-            anyhow::bail!("{}", DEPOSIT_WALLET_APPROVALS_CHECK_ONLY);
-        }
         let ctf_contract = Self::current_ctf_contract_address()?;
         let operator = Self::auto_redeem_operator_address()?;
 
-        if self.proxy_wallet_address.is_some() {
+        if self.sends_wallet_actions_via_relayer() {
             let call_data = Self::encode_set_approval_for_all_call_data(operator, enabled);
             let metadata = format!(
                 "{} Polymarket auto-redeem approval for operator {:#x}",
@@ -8369,9 +8520,10 @@ impl PolymarketApi {
 
     /// Approvals a trading wallet needs for CTF and Protocol V2 markets, per
     /// docs.polymarket.com/trading/wallets-auth.md: pUSD allowances for the V2 (Exchange V3),
-    /// standard and neg-risk exchanges and the neg-risk adapter; outcome-token approvals on the
-    /// Conditional Tokens contract and on the PositionManager (Exchange V3). The adapter accepts
-    /// either 0xd91E... (docs approvals list) or 0xadA2... (docs deprecation note).
+    /// standard and neg-risk exchanges and the neg-risk adapters; outcome-token approvals on the
+    /// Conditional Tokens contract and on the PositionManager (Exchange V3). The adapter rows
+    /// need both 0xd91E... (docs approvals list) and 0xadA2... (neg-risk merge/redeem target);
+    /// wallets set up on polymarket.com hold both. The set is the same for every wallet type.
     pub fn wallet_setup_approval_requirements() -> Result<Vec<WalletApprovalRequirement>> {
         let config = contract_config(POLYGON, false)
             .ok_or_else(|| anyhow::anyhow!("Failed to get contract config from SDK"))?;
@@ -8385,20 +8537,26 @@ impl PolymarketApi {
         })?;
         let mut adapters = Vec::new();
         if let Some(adapter) = neg_risk_config.neg_risk_adapter {
-            adapters.push(adapter);
+            adapters.push(("Neg Risk Adapter", adapter));
         }
-        adapters.push(Self::parse_hex_address(
-            POLYMARKET_NEG_RISK_CTF_COLLATERAL_ADAPTER_ADDRESS,
-        )?);
+        adapters.push((
+            "NegRiskCtfCollateralAdapter",
+            Self::parse_hex_address(POLYMARKET_NEG_RISK_CTF_COLLATERAL_ADAPTER_ADDRESS)?,
+        ));
         let pusd = config.collateral;
         let conditional_tokens = config.conditional_tokens;
         let position_manager = Self::parse_hex_address(POLYMARKET_POSITION_MANAGER_ADDRESS)?;
+        let v3 = ("Polymarket V2 Exchange", EXCHANGE_V3);
+        let exchange = ("CTF Exchange", exchange);
+        let neg_risk_exchange = ("Neg Risk CTF Exchange", neg_risk_exchange);
         let requirement =
             |name: &'static str,
+             token_name: &'static str,
              token: AlloyAddress,
              operator_approval: bool,
-             spenders: Vec<AlloyAddress>| WalletApprovalRequirement {
+             spenders: Vec<(&'static str, AlloyAddress)>| WalletApprovalRequirement {
                 name,
+                token_name,
                 token,
                 operator_approval,
                 spenders,
@@ -8406,48 +8564,96 @@ impl PolymarketApi {
         Ok(vec![
             requirement(
                 "pUSD allowance: Polymarket V2 Exchange",
+                "pUSD",
                 pusd,
                 false,
-                vec![EXCHANGE_V3],
+                vec![v3],
             ),
-            requirement("pUSD allowance: CTF Exchange", pusd, false, vec![exchange]),
+            requirement(
+                "pUSD allowance: CTF Exchange",
+                "pUSD",
+                pusd,
+                false,
+                vec![exchange],
+            ),
             requirement(
                 "pUSD allowance: Neg Risk CTF Exchange",
+                "pUSD",
                 pusd,
                 false,
                 vec![neg_risk_exchange],
             ),
             requirement(
                 "pUSD allowance: Neg Risk Adapter",
+                "pUSD",
                 pusd,
                 false,
                 adapters.clone(),
             ),
             requirement(
                 "PositionManager approval: Polymarket V2 Exchange",
+                "PositionManager",
                 position_manager,
                 true,
-                vec![EXCHANGE_V3],
+                vec![v3],
             ),
             requirement(
                 "Conditional Tokens approval: CTF Exchange",
+                "Conditional Tokens",
                 conditional_tokens,
                 true,
                 vec![exchange],
             ),
             requirement(
                 "Conditional Tokens approval: Neg Risk CTF Exchange",
+                "Conditional Tokens",
                 conditional_tokens,
                 true,
                 vec![neg_risk_exchange],
             ),
             requirement(
                 "Conditional Tokens approval: Neg Risk Adapter",
+                "Conditional Tokens",
                 conditional_tokens,
                 true,
                 adapters,
             ),
         ])
+    }
+
+    /// Folds per-spender approval reads into a status: a requirement is missing when any of its
+    /// spenders lacks the approval, and each such spender becomes one call to send.
+    fn wallet_approval_status_from_reads(
+        account: String,
+        requirements: &[WalletApprovalRequirement],
+        approved: &[Vec<bool>],
+    ) -> WalletApprovalStatus {
+        let mut missing = Vec::new();
+        let mut missing_calls = Vec::new();
+        for (requirement, reads) in requirements.iter().zip(approved) {
+            let mut requirement_missing = false;
+            for ((spender_name, spender), approved) in requirement.spenders.iter().zip(reads) {
+                if !approved {
+                    requirement_missing = true;
+                    missing_calls.push(WalletApprovalCall {
+                        requirement: requirement.name,
+                        token_name: requirement.token_name,
+                        token: requirement.token,
+                        spender_name,
+                        spender: *spender,
+                        operator_approval: requirement.operator_approval,
+                    });
+                }
+            }
+            if requirement_missing {
+                missing.push(requirement.name.to_string());
+            }
+        }
+        WalletApprovalStatus {
+            account,
+            missing,
+            missing_calls,
+        }
     }
 
     /// Read-only check (eth_call over the public Polygon RPC pool) of every approval in
@@ -8467,10 +8673,10 @@ impl PolymarketApi {
                     continue;
                 }
             };
-            let mut missing = Vec::new();
+            let mut approved_reads: Vec<Vec<bool>> = Vec::with_capacity(requirements.len());
             for requirement in &requirements {
-                let mut satisfied = false;
-                for spender in &requirement.spenders {
+                let mut reads = Vec::with_capacity(requirement.spenders.len());
+                for (_, spender) in &requirement.spenders {
                     let read: Result<bool> = if requirement.operator_approval {
                         let token = IERC1155::new(requirement.token, provider.clone());
                         match tokio::time::timeout(
@@ -8497,11 +8703,7 @@ impl PolymarketApi {
                         }
                     };
                     match read {
-                        Ok(true) => {
-                            satisfied = true;
-                            break;
-                        }
-                        Ok(false) => {}
+                        Ok(approved) => reads.push(approved),
                         Err(e) => {
                             last_error = Some(e.context(format!(
                                 "Failed to read {} via {}",
@@ -8511,14 +8713,13 @@ impl PolymarketApi {
                         }
                     }
                 }
-                if !satisfied {
-                    missing.push(requirement.name.to_string());
-                }
+                approved_reads.push(reads);
             }
-            return Ok(WalletApprovalStatus {
-                account: account.to_checksum(None),
-                missing,
-            });
+            return Ok(Self::wallet_approval_status_from_reads(
+                account.to_checksum(None),
+                &requirements,
+                &approved_reads,
+            ));
         }
         Err(last_error.unwrap_or_else(|| {
             anyhow::anyhow!("Failed to check wallet approvals: no usable Polygon RPC endpoint")
@@ -8538,6 +8739,13 @@ impl PolymarketApi {
             None if self.proxy_wallet_address.is_some() => "proxy",
             None => "eoa",
         }
+    }
+
+    /// Proxy, Safe and Deposit wallets send on-chain wallet actions through the relayer; an EOA
+    /// sends them directly. Keyed on the wallet type, not on POLY_PROXY_WALLET_ADDRESS.
+    fn sends_wallet_actions_via_relayer(&self) -> bool {
+        WalletApprovalRoute::for_wallet_type(self.wallet_type_label())
+            .is_some_and(WalletApprovalRoute::needs_relayer_key)
     }
 
     /// The signer (owner key) address and the trading wallet (funder) address, both EIP-55.
@@ -8569,10 +8777,67 @@ impl PolymarketApi {
         })
     }
 
-    /// Startup check, read-only: logs one warning and a `wallet_setup_incomplete` event when the
-    /// trading wallet lacks approvals, or a Proxy/Safe/Deposit wallet has no relayer key. The bot
-    /// never sends Protocol V2 approvals; the user finishes them on polymarket.com.
-    pub async fn warn_if_wallet_setup_incomplete(&self) {
+    /// RELAYER_API_KEY_ADDRESS (EIP-55) when the relayer key pair is set; it must be the signer.
+    pub fn relayer_api_key_address(&self) -> Result<Option<String>> {
+        self.relayer_api_key_primary_credentials()?
+            .map(|(_, address)| Ok(Self::parse_hex_address(address.as_str())?.to_checksum(None)))
+            .transpose()
+    }
+
+    /// EVPOLY_AUTO_APPROVE (default true): send missing trading approvals at startup.
+    /// false keeps the check-only warning.
+    pub fn auto_approve_enabled() -> bool {
+        Self::env_bool("EVPOLY_AUTO_APPROVE", true)
+    }
+
+    /// Decides what the startup wallet setup does with an approval check. Pure: no network.
+    pub fn plan_wallet_setup(
+        status: &WalletApprovalStatus,
+        wallet_type: &str,
+        relayer_key_present: bool,
+        auto_approve: bool,
+    ) -> WalletSetupPlan {
+        if status.complete() {
+            return WalletSetupPlan::Complete;
+        }
+        if !auto_approve {
+            return WalletSetupPlan::CheckOnly;
+        }
+        let Some(route) = WalletApprovalRoute::for_wallet_type(wallet_type) else {
+            return WalletSetupPlan::Unsupported;
+        };
+        if route.needs_relayer_key() && !relayer_key_present {
+            return WalletSetupPlan::MissingRelayerKey;
+        }
+        WalletSetupPlan::Send {
+            route,
+            calls: status.missing_calls.clone(),
+        }
+    }
+
+    /// POL still needed when `balance_wei` cannot pay `gas_units` at `max_fee_per_gas_wei`.
+    fn eoa_approval_gas_shortfall(
+        balance_wei: U256,
+        gas_units: u64,
+        max_fee_per_gas_wei: u128,
+    ) -> Option<U256> {
+        let needed = U256::from(gas_units).saturating_mul(U256::from(max_fee_per_gas_wei));
+        (balance_wei < needed).then_some(needed)
+    }
+
+    fn format_pol_wei(wei: U256) -> String {
+        let pol = Decimal::from_str(wei.to_string().as_str()).unwrap_or(Decimal::MAX)
+            / Decimal::from(1_000_000_000_000_000_000u64);
+        pol.round_dp(6).to_string()
+    }
+
+    /// Startup wallet setup, run once after authentication. Reads every trading approval; when
+    /// some are missing and EVPOLY_AUTO_APPROVE is on (default), sends exactly the missing ones
+    /// (Deposit Wallet: one relayer WALLET batch; Proxy/Safe: one relayer request; EOA: direct
+    /// transactions after a POL gas check), then reads them again. Never fails the bot: a missing
+    /// relayer key, no gas or a failed send logs one warning and a `wallet_setup_incomplete` event.
+    pub async fn ensure_wallet_setup_at_startup(&self) {
+        let auto_approve = Self::auto_approve_enabled();
         let wallet_type = self.wallet_type_label();
         let relayer_key = match self.relayer_key_status() {
             Ok(status) => status,
@@ -8582,153 +8847,224 @@ impl PolymarketApi {
             }
         };
         let relayer_key_needed = wallet_type != "eoa";
+        let relayer_key_missing = relayer_key_needed && relayer_key != "present";
         let status = match self.check_wallet_setup_approvals().await {
             Ok(status) => status,
             Err(e) => {
                 warn!(
-                    "Could not verify wallet approvals (read-only check): {:#}. Finish any approval prompts on polymarket.com if orders are rejected.",
+                    "Could not read wallet approvals: {:#}. Orders may be rejected until the approvals are in place.",
                     e
                 );
                 return;
             }
         };
-        let relayer_key_missing = relayer_key_needed && relayer_key == "missing";
-        if status.complete() && !relayer_key_missing {
-            log::info!(
-                "Wallet setup check: {} wallet {} has all trading approvals",
+        let report = |status: &WalletApprovalStatus, reason: &str, hint: &str| {
+            warn!(
+                "Wallet setup incomplete for {} wallet {}: missing approvals [{}]{}. {}",
                 wallet_type,
-                status.account
+                status.account,
+                status.missing.join(", "),
+                if relayer_key_missing {
+                    "; RELAYER_API_KEY/RELAYER_API_KEY_ADDRESS missing (needed for gasless approvals, redeem, merge and wrap)"
+                } else {
+                    ""
+                },
+                hint
             );
-            return;
-        }
-        warn!(
-            "Wallet setup incomplete for {} wallet {}: missing approvals [{}]{}. Finish the approval prompts on polymarket.com; this bot never sends Protocol V2 approval transactions.",
+            log_event(
+                "wallet_setup_incomplete",
+                serde_json::json!({
+                    "wallet_type": wallet_type,
+                    "funder": status.account,
+                    "missing_approvals": status.missing,
+                    "relayer_key": relayer_key,
+                    "relayer_key_needed": relayer_key_needed,
+                    "auto_approve": auto_approve,
+                    "reason": reason,
+                    "hint": hint,
+                }),
+            );
+        };
+        let (route, calls) = match Self::plan_wallet_setup(
+            &status,
+            wallet_type,
+            relayer_key == "present",
+            auto_approve,
+        ) {
+            WalletSetupPlan::Complete => {
+                if relayer_key_missing {
+                    report(
+                        &status,
+                        "relayer_key_missing",
+                        "Set RELAYER_API_KEY and RELAYER_API_KEY_ADDRESS (polymarket.com > Settings > API Keys) for gasless redeem, merge and wrap.",
+                    );
+                } else {
+                    info!(
+                        "Wallet setup check: {} wallet {} has all trading approvals",
+                        wallet_type, status.account
+                    );
+                }
+                return;
+            }
+            WalletSetupPlan::CheckOnly => {
+                report(
+                    &status,
+                    "auto_approve_off",
+                    "EVPOLY_AUTO_APPROVE=false: approvals are not sent; set it to true or finish the approval prompts on polymarket.com.",
+                );
+                return;
+            }
+            WalletSetupPlan::MissingRelayerKey => {
+                report(
+                    &status,
+                    "relayer_key_missing",
+                    "The bot sends missing approvals through the Polymarket relayer: set RELAYER_API_KEY and RELAYER_API_KEY_ADDRESS (polymarket.com > Settings > API Keys) and restart.",
+                );
+                return;
+            }
+            WalletSetupPlan::Unsupported => {
+                report(
+                    &status,
+                    "unsupported_wallet_type",
+                    "POLY_SIGNATURE_TYPE must be 0, 1, 2 or 3.",
+                );
+                return;
+            }
+            WalletSetupPlan::Send { route, calls } => (route, calls),
+        };
+        info!(
+            "Wallet setup: sending {} missing approval(s) for {} wallet {} via {}",
+            calls.len(),
             wallet_type,
             status.account,
-            status.missing.join(", "),
-            if relayer_key_missing {
-                "; RELAYER_API_KEY/RELAYER_API_KEY_ADDRESS missing (needed for gasless redeem, merge and wrap)"
-            } else {
-                ""
+            route.as_str()
+        );
+        match self
+            .send_wallet_approval_calls(route, calls.as_slice(), wallet_type)
+            .await
+        {
+            Ok(WalletApprovalSendOutcome::Sent) => {}
+            Ok(WalletApprovalSendOutcome::InsufficientGas {
+                balance_wei,
+                needed_wei,
+            }) => {
+                report(
+                    &status,
+                    "insufficient_pol_for_gas",
+                    format!(
+                        "The EOA holds {} POL but the approval transactions need about {} POL for gas; send a little POL to {} and restart.",
+                        Self::format_pol_wei(balance_wei),
+                        Self::format_pol_wei(needed_wei),
+                        status.account
+                    )
+                    .as_str(),
+                );
+                return;
             }
-        );
-        log_event(
-            "wallet_setup_incomplete",
-            serde_json::json!({
-                "wallet_type": wallet_type,
-                "funder": status.account,
-                "missing_approvals": status.missing,
-                "relayer_key": relayer_key,
-                "relayer_key_needed": relayer_key_needed,
-                "hint": "finish the approval prompts on polymarket.com",
-            }),
-        );
-    }
-
-    fn trading_approval_targets(
-        ctf_contract_address: Address,
-        exchange_address: Address,
-        neg_risk_exchange_address: Address,
-        neg_risk_adapter: Option<Address>,
-    ) -> (Vec<(&'static str, Address)>, Vec<(&'static str, Address)>) {
-        let mut collateral_targets: Vec<(&'static str, Address)> = vec![
-            ("Conditional Tokens", ctf_contract_address),
-            ("CTF Exchange", exchange_address),
-            ("Neg Risk CTF Exchange", neg_risk_exchange_address),
-        ];
-        let mut operator_targets: Vec<(&'static str, Address)> = vec![
-            ("CTF Exchange", exchange_address),
-            ("Neg Risk CTF Exchange", neg_risk_exchange_address),
-        ];
-
-        if let Some(adapter) = neg_risk_adapter {
-            collateral_targets.push(("Neg Risk Adapter", adapter));
-            operator_targets.push(("Neg Risk Adapter", adapter));
+            Err(e) => {
+                report(
+                    &status,
+                    "approval_send_failed",
+                    format!("Sending approvals failed: {:#}", e).as_str(),
+                );
+                return;
+            }
         }
-
-        (collateral_targets, operator_targets)
-    }
-
-    /// Set both pUSD collateral (ERC-20) and CTF (ERC-1155) approvals for all trading contracts:
-    /// - Conditional Tokens contract (pUSD approval only)
-    /// - CTF Exchange
-    /// - Neg Risk CTF Exchange
-    /// - Neg Risk Adapter (if present)
-    ///
-    /// Proxy wallets use relayer submit flow (gasless); EOAs use direct RPC transactions.
-    pub async fn set_all_trading_approvals(&self) -> Result<()> {
-        use polymarket_client_sdk_v2::types::address;
-
-        if self.signature_type == Some(3) {
-            anyhow::bail!("{}", DEPOSIT_WALLET_APPROVALS_CHECK_ONLY);
-        }
-
-        const PUSD_ADDRESS: Address = address!("0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB");
-
-        let config = contract_config(POLYGON, false)
-            .ok_or_else(|| anyhow::anyhow!("Failed to get contract config from SDK"))?;
-        let neg_risk_config = contract_config(POLYGON, true)
-            .ok_or_else(|| anyhow::anyhow!("Failed to get neg risk contract config from SDK"))?;
-
-        let ctf_contract_address = config.conditional_tokens;
-        let (collateral_targets, operator_targets) = Self::trading_approval_targets(
-            ctf_contract_address,
-            config.exchange_v2.unwrap_or(config.exchange),
-            neg_risk_config
-                .exchange_v2
-                .unwrap_or(neg_risk_config.exchange),
-            neg_risk_config.neg_risk_adapter,
-        );
-
-        eprintln!(
-            "🔐 Setting approvals for {} collateral target(s) and {} operator target(s)",
-            collateral_targets.len(),
-            operator_targets.len()
-        );
-        eprintln!("   pUSD contract: {:#x}", PUSD_ADDRESS);
-        eprintln!("   CTF contract:  {:#x}", ctf_contract_address);
-
-        if self.proxy_wallet_address.is_some() {
-            // Single relayer submit with all approvals batched as proxy calls.
-            let mut calls: Vec<(AlloyAddress, String)> =
-                Vec::with_capacity(collateral_targets.len() + operator_targets.len());
-            for (name, target) in &collateral_targets {
-                eprintln!("   - {} ({:#x})", name, target);
-                calls.push((
-                    PUSD_ADDRESS,
-                    Self::encode_erc20_approve_call_data(*target, U256::MAX),
-                ));
-            }
-            for (_name, target) in &operator_targets {
-                calls.push((
-                    ctf_contract_address,
-                    Self::encode_set_approval_for_all_call_data(*target, true),
-                ));
-            }
-
-            let metadata = format!(
-                "Set pUSD+CTF approvals for {} collateral targets and {} operator targets",
-                collateral_targets.len(),
-                operator_targets.len()
+        if let Err(e) = self.update_balance_allowance_for_collateral(true).await {
+            warn!(
+                "CLOB collateral allowance refresh after approvals failed: {:#}",
+                e
             );
+        }
+        match self.check_wallet_setup_approvals().await {
+            Ok(after) if after.complete() => info!(
+                "Wallet setup: {} wallet {} now has all trading approvals",
+                wallet_type, after.account
+            ),
+            Ok(after) => report(
+                &after,
+                "approvals_still_missing_after_send",
+                "Approvals were sent but are not all visible yet; the next start checks again.",
+            ),
+            Err(e) => warn!("Could not re-read wallet approvals after sending: {:#}", e),
+        }
+    }
+
+    /// Sends `calls` for the trading wallet over `route` and logs one `wallet_approval_sent`
+    /// event per approval. Callers pass only missing approvals.
+    async fn send_wallet_approval_calls(
+        &self,
+        route: WalletApprovalRoute,
+        calls: &[WalletApprovalCall],
+        wallet_type: &str,
+    ) -> Result<WalletApprovalSendOutcome> {
+        if calls.is_empty() {
+            return Ok(WalletApprovalSendOutcome::Sent);
+        }
+        let log_sent = |call: &WalletApprovalCall,
+                        relayer_transaction_id: Option<&str>,
+                        transaction_hash: Option<&str>,
+                        confirmed: bool| {
+            info!(
+                "Wallet approval sent: {} ({}) relayer_id={} tx={} confirmed={}",
+                call.contract_label(),
+                call.requirement,
+                relayer_transaction_id.unwrap_or("-"),
+                transaction_hash.unwrap_or("-"),
+                confirmed
+            );
+            log_event(
+                "wallet_approval_sent",
+                serde_json::json!({
+                    "wallet_type": wallet_type,
+                    "route": route.as_str(),
+                    "approval": call.requirement,
+                    "contract": call.contract_label(),
+                    "token": call.token.to_checksum(None),
+                    "spender": call.spender.to_checksum(None),
+                    "call": if call.operator_approval { "setApprovalForAll" } else { "approve" },
+                    "relayer_transaction_id": relayer_transaction_id,
+                    "transaction_hash": transaction_hash,
+                    "confirmed": confirmed,
+                }),
+            );
+        };
+        if route != WalletApprovalRoute::DirectEoa {
+            let batch: Vec<(AlloyAddress, String)> = calls
+                .iter()
+                .map(|call| (call.token, call.call_data()))
+                .collect();
+            let metadata = format!("Set {} missing trading approval(s)", calls.len());
             let relayer_request = self
-                .build_relayer_request_for_calls(calls, metadata.as_str())
+                .build_relayer_request_for_calls(batch, metadata.as_str())
                 .await?;
-            let _ = self
-                .submit_relayer_redeem_request(relayer_request, "Relayer approvals batch", true)
+            let (relayer_transaction_id, response) = self
+                .submit_relayer_request_tracked(relayer_request, "Relayer approvals batch")
                 .await?;
-            eprintln!("✅ Relayer approval batch confirmed");
-            return Ok(());
+            let transaction_hash = response
+                .success
+                .then_some(response.transaction_hash.as_deref())
+                .flatten();
+            for call in calls {
+                log_sent(
+                    call,
+                    Some(relayer_transaction_id.as_str()),
+                    transaction_hash,
+                    response.success,
+                );
+            }
+            return Ok(WalletApprovalSendOutcome::Sent);
         }
 
-        // EOA fallback path: submit direct on-chain txs.
+        use alloy::providers::Provider as _;
         let private_key = self
             .private_key
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Private key required for direct approval txs"))?;
         let signer = LocalSigner::from_str(private_key)
-            .context("Failed to create signer from private key")?
+            .map_err(|_| anyhow::anyhow!("POLY_PRIVATE_KEY is not a valid private key"))?
             .with_chain_id(Some(POLYGON));
+        let from = signer.address();
         let mut provider_opt = None;
         let mut last_connect_error: Option<anyhow::Error> = None;
         for rpc_url in Self::polygon_rpc_http_urls() {
@@ -8755,35 +9091,155 @@ impl PolymarketApi {
             })
         })?;
 
-        let usdc = IERC20::new(PUSD_ADDRESS, provider.clone());
-        let ctf = IERC1155::new(ctf_contract_address, provider.clone());
-
-        for (name, target) in &collateral_targets {
-            eprintln!("   - {} ({:#x})", name, target);
-            let usdc_tx = usdc
-                .approve(*target, U256::MAX)
-                .send()
-                .await
-                .with_context(|| format!("pUSD approve send failed for {}", name))?
-                .watch()
-                .await
-                .with_context(|| format!("pUSD approve confirm failed for {}", name))?;
-            eprintln!("     ✅ pUSD approved tx={:#x}", usdc_tx);
+        // Gas check first: nothing is sent unless the EOA can pay for every approval.
+        let mut gas_units = 0u64;
+        for call in calls {
+            let estimate = if call.operator_approval {
+                IERC1155::new(call.token, provider.clone())
+                    .setApprovalForAll(call.spender, true)
+                    .from(from)
+                    .estimate_gas()
+                    .await
+            } else {
+                IERC20::new(call.token, provider.clone())
+                    .approve(call.spender, U256::MAX)
+                    .from(from)
+                    .estimate_gas()
+                    .await
+            }
+            .with_context(|| format!("gas estimate failed for {}", call.contract_label()))?;
+            gas_units = gas_units.saturating_add(estimate);
+        }
+        let fees = provider
+            .estimate_eip1559_fees()
+            .await
+            .context("Failed to read Polygon gas fees")?;
+        let balance_wei = provider
+            .get_balance(from)
+            .await
+            .context("Failed to read the EOA POL balance")?;
+        if let Some(needed_wei) =
+            Self::eoa_approval_gas_shortfall(balance_wei, gas_units, fees.max_fee_per_gas)
+        {
+            return Ok(WalletApprovalSendOutcome::InsufficientGas {
+                balance_wei,
+                needed_wei,
+            });
         }
 
-        for (name, target) in &operator_targets {
-            let ctf_tx = ctf
-                .setApprovalForAll(*target, true)
-                .send()
-                .await
-                .with_context(|| format!("CTF setApprovalForAll send failed for {}", name))?
-                .watch()
-                .await
-                .with_context(|| format!("CTF setApprovalForAll confirm failed for {}", name))?;
-            eprintln!("     ✅ CTF approved tx={:#x}", ctf_tx);
+        for call in calls {
+            let pending = if call.operator_approval {
+                IERC1155::new(call.token, provider.clone())
+                    .setApprovalForAll(call.spender, true)
+                    .send()
+                    .await
+            } else {
+                IERC20::new(call.token, provider.clone())
+                    .approve(call.spender, U256::MAX)
+                    .send()
+                    .await
+            }
+            .with_context(|| format!("approval send failed for {}", call.contract_label()))?;
+            let transaction_hash = format!("{:#x}", pending.tx_hash());
+            let receipt =
+                tokio::time::timeout(WALLET_APPROVAL_EOA_RECEIPT_TIMEOUT, pending.get_receipt())
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "approval tx {} for {} not mined within {}s",
+                            transaction_hash,
+                            call.contract_label(),
+                            WALLET_APPROVAL_EOA_RECEIPT_TIMEOUT.as_secs()
+                        )
+                    })?
+                    .with_context(|| {
+                        format!("approval receipt failed for {}", call.contract_label())
+                    })?;
+            if !receipt.status() {
+                anyhow::bail!(
+                    "approval tx {} for {} reverted",
+                    transaction_hash,
+                    call.contract_label()
+                );
+            }
+            log_sent(call, None, Some(transaction_hash.as_str()), true);
+        }
+        Ok(WalletApprovalSendOutcome::Sent)
+    }
+
+    fn trading_approval_targets(
+        ctf_contract_address: Address,
+        exchange_address: Address,
+        neg_risk_exchange_address: Address,
+        neg_risk_adapter: Option<Address>,
+    ) -> (Vec<(&'static str, Address)>, Vec<(&'static str, Address)>) {
+        let mut collateral_targets: Vec<(&'static str, Address)> = vec![
+            ("Conditional Tokens", ctf_contract_address),
+            ("CTF Exchange", exchange_address),
+            ("Neg Risk CTF Exchange", neg_risk_exchange_address),
+        ];
+        let mut operator_targets: Vec<(&'static str, Address)> = vec![
+            ("CTF Exchange", exchange_address),
+            ("Neg Risk CTF Exchange", neg_risk_exchange_address),
+        ];
+
+        if let Some(adapter) = neg_risk_adapter {
+            collateral_targets.push(("Neg Risk Adapter", adapter));
+            operator_targets.push(("Neg Risk Adapter", adapter));
         }
 
-        eprintln!("✅ All direct approvals confirmed");
+        (collateral_targets, operator_targets)
+    }
+
+    /// Sends every missing trading approval (`wallet_setup_approval_requirements`, the
+    /// documented set) for the configured wallet: one relayer request for a Proxy, Safe or
+    /// Deposit Wallet (needs the Relayer API key), direct transactions for an EOA (needs POL for
+    /// gas). Nothing is sent when every approval is already in place.
+    pub async fn set_all_trading_approvals(&self) -> Result<()> {
+        let status = self.check_wallet_setup_approvals().await?;
+        let wallet_type = self.wallet_type_label();
+        if status.complete() {
+            eprintln!(
+                "All trading approvals are already set for {} wallet {}",
+                wallet_type, status.account
+            );
+            return Ok(());
+        }
+        let route = WalletApprovalRoute::for_wallet_type(wallet_type).ok_or_else(|| {
+            anyhow::anyhow!("Unsupported wallet type for approvals: {}", wallet_type)
+        })?;
+        eprintln!(
+            "Setting {} missing approval(s) for {} wallet {} via {}",
+            status.missing_calls.len(),
+            wallet_type,
+            status.account,
+            route.as_str()
+        );
+        for call in &status.missing_calls {
+            eprintln!("   - {} ({:#x})", call.contract_label(), call.spender);
+        }
+        match self
+            .send_wallet_approval_calls(route, status.missing_calls.as_slice(), wallet_type)
+            .await?
+        {
+            WalletApprovalSendOutcome::Sent => {}
+            WalletApprovalSendOutcome::InsufficientGas {
+                balance_wei,
+                needed_wei,
+            } => anyhow::bail!(
+                "EOA {} holds {} POL; the approval transactions need about {} POL for gas",
+                status.account,
+                Self::format_pol_wei(balance_wei),
+                Self::format_pol_wei(needed_wei)
+            ),
+        }
+        if let Err(e) = self.update_balance_allowance_for_collateral(true).await {
+            warn!(
+                "CLOB collateral allowance refresh after approvals failed: {:#}",
+                e
+            );
+        }
+        eprintln!("Approvals sent");
         Ok(())
     }
 
@@ -8905,9 +9361,6 @@ impl PolymarketApi {
     /// - If using proxy_wallet_address: Uses relayer (gasless, no MATIC needed)
     /// - If NOT using proxy_wallet_address: The wallet derived from private_key needs MATIC
     pub async fn set_approval_for_all_clob(&self) -> Result<()> {
-        if self.signature_type == Some(3) {
-            anyhow::bail!("{}", DEPOSIT_WALLET_APPROVALS_CHECK_ONLY);
-        }
         // Get addresses from SDK's contract_config
         // Based on SDK example: https://github.com/Polymarket/rs-clob-client/blob/main/examples/approvals.rs
         // - config.conditional_tokens = CTF contract (where we call setApprovalForAll)
@@ -8931,11 +9384,10 @@ impl PolymarketApi {
             "   This will approve the Exchange contract to manage ALL your conditional tokens"
         );
 
-        // For proxy wallets, use relayer (gasless transactions)
-        // For EOA wallets, use direct RPC call
-        if let Some(proxy_addr) = &self.proxy_wallet_address {
-            eprintln!("   🔄 Using Polymarket relayer for proxy wallet (gasless transaction)");
-            eprintln!("   Proxy wallet: {}", proxy_addr);
+        // Proxy, Safe and Deposit wallets use the relayer (gasless); an EOA uses a direct RPC call.
+        if self.sends_wallet_actions_via_relayer() {
+            eprintln!("   🔄 Using Polymarket relayer for the smart wallet (gasless transaction)");
+            eprintln!("   Trading wallet: {}", self.trading_account_address()?);
 
             // Use relayer to execute setApprovalForAll from proxy wallet
             // Based on: https://docs.polymarket.com/developers/builders/relayer-client
@@ -10064,6 +10516,18 @@ impl PolymarketApi {
         context_label: &str,
         _allow_relayer_api_key_fallback: bool,
     ) -> Result<RedeemResponse> {
+        self.submit_relayer_request_tracked(relayer_request, context_label)
+            .await
+            .map(|(_, response)| response)
+    }
+
+    /// Submits a signed relayer request and waits for it; returns the relayer transaction id
+    /// with the confirmation result.
+    async fn submit_relayer_request_tracked(
+        &self,
+        relayer_request: serde_json::Value,
+        context_label: &str,
+    ) -> Result<(String, RedeemResponse)> {
         let (key, address) = self.relayer_api_key_primary_credentials()?.ok_or_else(|| {
             anyhow::anyhow!("This wallet operation requires your Polymarket RELAYER_API_KEY and RELAYER_API_KEY_ADDRESS. Configure them in wallet settings; EVPOLY onboarding is no longer used.")
         })?;
@@ -10083,7 +10547,8 @@ impl PolymarketApi {
         let transaction_id = relayer_response["transactionID"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("Missing transactionID in relayer response"))?;
-        self.check_relayer_transaction(transaction_id).await
+        let response = self.check_relayer_transaction(transaction_id).await?;
+        Ok((transaction_id.to_string(), response))
     }
 
     /// Redeem winning conditional tokens after market resolution.
@@ -10916,6 +11381,44 @@ mod tests {
         assert_eq!(funder, "0x52908400098527886E0F7030069857D2E4169EE7");
     }
 
+    fn documented_approval_calls() -> Vec<(AlloyAddress, AlloyAddress, bool)> {
+        let address = |raw: &str| AlloyAddress::from_str(raw).expect("address");
+        let pusd = address("0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB");
+        let ctf = address("0x4D97DCd97eC945f40cF65F87097ACe5EA0476045");
+        let position_manager = address("0x006F54F7f9A22e0000CC2AB60031000000ae9fEF");
+        let v3 = address("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa");
+        let exchange = address("0xE111180000d2663C0091e4f400237545B87B996B");
+        let neg_exchange = address("0xe2222d279d744050d28e00520010520000310F59");
+        let adapter = address("0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296");
+        let collateral_adapter = address("0xadA2005600Dec949baf300f4C6120000bDB6eAab");
+        vec![
+            (pusd, v3, false),
+            (pusd, exchange, false),
+            (pusd, neg_exchange, false),
+            (pusd, adapter, false),
+            (pusd, collateral_adapter, false),
+            (position_manager, v3, true),
+            (ctf, exchange, true),
+            (ctf, neg_exchange, true),
+            (ctf, adapter, true),
+            (ctf, collateral_adapter, true),
+        ]
+    }
+
+    fn approval_status_with(approved: bool) -> WalletApprovalStatus {
+        let requirements =
+            PolymarketApi::wallet_setup_approval_requirements().expect("requirements");
+        let reads: Vec<Vec<bool>> = requirements
+            .iter()
+            .map(|r| vec![approved; r.spenders.len()])
+            .collect();
+        PolymarketApi::wallet_approval_status_from_reads(
+            "0x1111111111111111111111111111111111111111".to_string(),
+            &requirements,
+            &reads,
+        )
+    }
+
     #[test]
     fn wallet_setup_approvals_cover_v2_exchange_position_manager_and_both_adapters() {
         let requirements =
@@ -10934,41 +11437,305 @@ mod tests {
                 "Conditional Tokens approval: Neg Risk Adapter",
             ]
         );
-        let address = |raw: &str| AlloyAddress::from_str(raw).expect("address");
-        let pusd = address("0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB");
-        let ctf = address("0x4D97DCd97eC945f40cF65F87097ACe5EA0476045");
-        let position_manager = address("0x006F54F7f9A22e0000CC2AB60031000000ae9fEF");
-        let v3 = address("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa");
-        let exchange = address("0xE111180000d2663C0091e4f400237545B87B996B");
-        let neg_exchange = address("0xe2222d279d744050d28e00520010520000310F59");
-        let adapters = vec![
-            address("0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296"),
-            address("0xadA2005600Dec949baf300f4C6120000bDB6eAab"),
+        // Both adapters are required (wallets set up on polymarket.com hold both).
+        let adapter_spenders: Vec<&str> = requirements[3].spenders.iter().map(|s| s.0).collect();
+        assert_eq!(
+            adapter_spenders,
+            vec!["Neg Risk Adapter", "NegRiskCtfCollateralAdapter"]
+        );
+        assert_eq!(requirements[7].spenders, requirements[3].spenders);
+
+        // Everything missing: exactly the documented calls, in order, and nothing else.
+        let status = approval_status_with(false);
+        assert_eq!(status.missing, names);
+        let calls: Vec<(AlloyAddress, AlloyAddress, bool)> = status
+            .missing_calls
+            .iter()
+            .map(|c| (c.token, c.spender, c.operator_approval))
+            .collect();
+        assert_eq!(calls, documented_approval_calls());
+        assert_eq!(
+            status.missing_calls[4].contract_label(),
+            "pUSD -> NegRiskCtfCollateralAdapter"
+        );
+        assert_eq!(
+            status.missing_calls[5].contract_label(),
+            "PositionManager -> Polymarket V2 Exchange"
+        );
+        assert!(!status.complete());
+        assert!(approval_status_with(true).complete());
+    }
+
+    #[test]
+    fn wallet_approval_route_and_set_per_wallet_type() {
+        let proxy = Some("0x1111111111111111111111111111111111111111".to_string());
+        let deposit = Some("0x2222222222222222222222222222222222222222".to_string());
+        let cases = [
+            (Some(0), None, None, "eoa", WalletApprovalRoute::DirectEoa),
+            (
+                Some(1),
+                proxy.clone(),
+                None,
+                "proxy",
+                WalletApprovalRoute::RelayerProxy,
+            ),
+            (
+                Some(2),
+                proxy.clone(),
+                None,
+                "safe",
+                WalletApprovalRoute::RelayerSafe,
+            ),
+            // The desktop also mirrors the deposit wallet into POLY_PROXY_WALLET_ADDRESS.
+            (
+                Some(3),
+                deposit.clone(),
+                deposit.clone(),
+                "deposit",
+                WalletApprovalRoute::RelayerWalletBatch,
+            ),
+            (
+                Some(3),
+                None,
+                deposit.clone(),
+                "deposit",
+                WalletApprovalRoute::RelayerWalletBatch,
+            ),
+            (
+                None,
+                proxy.clone(),
+                None,
+                "proxy",
+                WalletApprovalRoute::RelayerProxy,
+            ),
+            (None, None, None, "eoa", WalletApprovalRoute::DirectEoa),
         ];
-        let expected = [
-            (pusd, false, vec![v3]),
-            (pusd, false, vec![exchange]),
-            (pusd, false, vec![neg_exchange]),
-            (pusd, false, adapters.clone()),
-            (position_manager, true, vec![v3]),
-            (ctf, true, vec![exchange]),
-            (ctf, true, vec![neg_exchange]),
-            (ctf, true, adapters),
-        ];
-        for (requirement, (token, operator, spenders)) in requirements.iter().zip(expected) {
-            assert_eq!(requirement.token, token, "{}", requirement.name);
-            assert_eq!(
-                requirement.operator_approval, operator,
-                "{}",
-                requirement.name
+        let missing = approval_status_with(false);
+        for (sig, proxy_wallet, deposit_wallet, label, route) in cases {
+            let api = PolymarketApi::new(
+                "https://gamma-api.polymarket.com".to_string(),
+                "https://clob.polymarket.com".to_string(),
+                None,
+                proxy_wallet,
+                deposit_wallet,
+                None,
+                sig,
             );
-            assert_eq!(requirement.spenders, spenders, "{}", requirement.name);
+            assert_eq!(api.wallet_type_label(), label, "{sig:?}");
+            assert_eq!(WalletApprovalRoute::for_wallet_type(label), Some(route));
+            assert_eq!(
+                api.sends_wallet_actions_via_relayer(),
+                route != WalletApprovalRoute::DirectEoa,
+                "{sig:?}"
+            );
+            // Same documented set for every wallet type.
+            match PolymarketApi::plan_wallet_setup(&missing, label, true, true) {
+                WalletSetupPlan::Send {
+                    route: planned,
+                    calls,
+                } => {
+                    assert_eq!(planned, route);
+                    assert_eq!(calls, missing.missing_calls);
+                }
+                other => panic!("{label}: expected Send, got {other:?}"),
+            }
+            // Without a relayer key only the EOA can still send.
+            let no_key = PolymarketApi::plan_wallet_setup(&missing, label, false, true);
+            if route.needs_relayer_key() {
+                assert_eq!(no_key, WalletSetupPlan::MissingRelayerKey, "{label}");
+            } else {
+                assert!(matches!(no_key, WalletSetupPlan::Send { .. }), "{label}");
+            }
         }
-        let status = WalletApprovalStatus {
-            account: "0x1111111111111111111111111111111111111111".to_string(),
-            missing: Vec::new(),
-        };
-        assert!(status.complete());
+        assert_eq!(
+            PolymarketApi::plan_wallet_setup(&missing, "unknown", true, true),
+            WalletSetupPlan::Unsupported
+        );
+    }
+
+    #[test]
+    fn wallet_approval_calldata_matches_abi_encoding_for_every_documented_call() {
+        let status = approval_status_with(false);
+        assert_eq!(status.missing_calls.len(), 10);
+        for call in &status.missing_calls {
+            let expected = if call.operator_approval {
+                IERC1155::setApprovalForAllCall {
+                    operator: call.spender,
+                    approved: true,
+                }
+                .abi_encode()
+            } else {
+                IERC20::approveCall {
+                    spender: call.spender,
+                    value: U256::MAX,
+                }
+                .abi_encode()
+            };
+            let data = call.call_data();
+            assert_eq!(
+                data,
+                format!("0x{}", hex::encode(&expected)),
+                "{}",
+                call.contract_label()
+            );
+            let selector = if call.operator_approval {
+                "0xa22cb465"
+            } else {
+                "0x095ea7b3"
+            };
+            assert!(data.starts_with(selector), "{}", call.contract_label());
+            assert_eq!(data.len(), 2 + 8 + 128);
+        }
+        // Fixed vectors: pUSD approve(Exchange V3, max) and PositionManager
+        // setApprovalForAll(Exchange V3, true).
+        assert_eq!(
+            status.missing_calls[0].call_data(),
+            "0x095ea7b3000000000000000000000000e3333700ca9d93003f00f0f71f8515005f6c00aaffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        );
+        assert_eq!(
+            status.missing_calls[5].call_data(),
+            "0xa22cb465000000000000000000000000e3333700ca9d93003f00f0f71f8515005f6c00aa0000000000000000000000000000000000000000000000000000000000000001"
+        );
+    }
+
+    #[test]
+    fn wallet_setup_sends_nothing_when_every_approval_is_present() {
+        let complete = approval_status_with(true);
+        assert!(complete.missing.is_empty());
+        assert!(complete.missing_calls.is_empty());
+        for label in ["eoa", "proxy", "safe", "deposit", "unknown"] {
+            for relayer_key in [true, false] {
+                for auto_approve in [true, false] {
+                    assert_eq!(
+                        PolymarketApi::plan_wallet_setup(
+                            &complete,
+                            label,
+                            relayer_key,
+                            auto_approve
+                        ),
+                        WalletSetupPlan::Complete
+                    );
+                }
+            }
+        }
+
+        // Only what is missing is sent: here the collateral adapter outcome-token approval.
+        let requirements =
+            PolymarketApi::wallet_setup_approval_requirements().expect("requirements");
+        let mut reads: Vec<Vec<bool>> = requirements
+            .iter()
+            .map(|r| vec![true; r.spenders.len()])
+            .collect();
+        reads[7][1] = false;
+        let partial = PolymarketApi::wallet_approval_status_from_reads(
+            "0x1111111111111111111111111111111111111111".to_string(),
+            &requirements,
+            &reads,
+        );
+        assert_eq!(
+            partial.missing,
+            vec!["Conditional Tokens approval: Neg Risk Adapter".to_string()]
+        );
+        assert_eq!(partial.missing_calls.len(), 1);
+        assert_eq!(
+            partial.missing_calls[0].contract_label(),
+            "Conditional Tokens -> NegRiskCtfCollateralAdapter"
+        );
+        match PolymarketApi::plan_wallet_setup(&partial, "deposit", true, true) {
+            WalletSetupPlan::Send { calls, .. } => assert_eq!(calls, partial.missing_calls),
+            other => panic!("expected Send, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wallet_setup_auto_approve_off_only_reports() {
+        let missing = approval_status_with(false);
+        for label in ["eoa", "proxy", "safe", "deposit"] {
+            assert_eq!(
+                PolymarketApi::plan_wallet_setup(&missing, label, true, false),
+                WalletSetupPlan::CheckOnly
+            );
+        }
+        // EVPOLY_AUTO_APPROVE defaults to on; "false" turns it off. No other test reads it.
+        let previous = std::env::var("EVPOLY_AUTO_APPROVE").ok();
+        std::env::remove_var("EVPOLY_AUTO_APPROVE");
+        assert!(PolymarketApi::auto_approve_enabled());
+        std::env::set_var("EVPOLY_AUTO_APPROVE", "false");
+        assert!(!PolymarketApi::auto_approve_enabled());
+        std::env::set_var("EVPOLY_AUTO_APPROVE", "true");
+        assert!(PolymarketApi::auto_approve_enabled());
+        match previous {
+            Some(value) => std::env::set_var("EVPOLY_AUTO_APPROVE", value),
+            None => std::env::remove_var("EVPOLY_AUTO_APPROVE"),
+        }
+    }
+
+    #[test]
+    fn deposit_wallet_approvals_go_in_one_wallet_batch() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            // Public Hardhat test key #0, never a funded wallet.
+            let signer = PrivateKeySigner::from_str(
+                "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            )
+            .expect("signer");
+            let wallet =
+                PolymarketApi::parse_hex_address("0x2222222222222222222222222222222222222222")
+                    .expect("wallet");
+            let missing = approval_status_with(false);
+            let batch: Vec<(AlloyAddress, String)> = missing
+                .missing_calls
+                .iter()
+                .map(|call| (call.token, call.call_data()))
+                .collect();
+            let body = PolymarketApi::deposit_wallet_relayer_request_body(
+                &signer,
+                wallet,
+                "7",
+                1_800_000_000,
+                batch,
+                "Set 10 missing trading approval(s)",
+            )
+            .await
+            .expect("batch");
+            assert_eq!(body["type"], "WALLET");
+            let calls = body["depositWalletParams"]["calls"]
+                .as_array()
+                .expect("calls");
+            assert_eq!(calls.len(), 10);
+            for (sent, call) in calls.iter().zip(&missing.missing_calls) {
+                assert_eq!(sent["target"], format!("{:#x}", call.token));
+                assert_eq!(sent["value"], "0");
+                assert_eq!(sent["data"], call.call_data());
+            }
+        });
+    }
+
+    #[test]
+    fn eoa_approval_gas_check_needs_the_full_max_fee() {
+        let gwei = 1_000_000_000u128;
+        // 535,137 gas: eth_estimateGas sum of the ten approvals on Polygon, 1 Dec 2026.
+        let needed = U256::from(535_137u64) * U256::from(300 * gwei);
+        assert_eq!(
+            PolymarketApi::eoa_approval_gas_shortfall(
+                needed - U256::from(1u8),
+                535_137,
+                300 * gwei
+            ),
+            Some(needed)
+        );
+        assert_eq!(
+            PolymarketApi::eoa_approval_gas_shortfall(needed, 535_137, 300 * gwei),
+            None
+        );
+        assert_eq!(
+            PolymarketApi::eoa_approval_gas_shortfall(U256::ZERO, 535_137, 300 * gwei),
+            Some(needed)
+        );
+        assert_eq!(
+            PolymarketApi::format_pol_wei(U256::from(160_541_100_000_000_000u128)),
+            "0.160541"
+        );
     }
 
     #[test]
@@ -11991,6 +12758,116 @@ mod tests {
             seen
         });
         (format!("http://{}", addr), handle)
+    }
+
+    #[test]
+    fn clob_current_rewards_walks_every_page_until_the_end_cursor() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let row = |cid: &str, rate: f64| {
+                format!(
+                    r#"{{"condition_id":"{cid}","rewards_config":[{{"asset_address":"0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB","rate_per_day":{rate}}}],"rewards_max_spread":4.5,"rewards_min_size":50,"native_daily_rate":{rate},"total_daily_rate":{rate}}}"#
+                )
+            };
+            // Live shape (1 Dec 2026): {data, next_cursor, limit, count}; last page "LTE=".
+            let (base, server) = spawn_canned_http_server(vec![
+                (
+                    "GET /rewards/markets/current?sponsored=false ",
+                    200,
+                    format!(
+                        r#"{{"data":[{},{}],"next_cursor":"NTAw","limit":2,"count":2}}"#,
+                        row("0x01", 15.0),
+                        row("0x02", 5.0)
+                    ),
+                ),
+                (
+                    "GET /rewards/markets/current?sponsored=false&next_cursor=NTAw ",
+                    200,
+                    format!(
+                        r#"{{"data":[{},{}],"next_cursor":"MTAwMA==","limit":2,"count":2}}"#,
+                        row("0x03", 90.0),
+                        row("0x01", 15.0)
+                    ),
+                ),
+                (
+                    "GET /rewards/markets/current?sponsored=false&next_cursor=MTAwMA",
+                    200,
+                    format!(
+                        r#"{{"data":[{}],"next_cursor":"LTE=","limit":2,"count":1}}"#,
+                        row("0x04", 7.0)
+                    ),
+                ),
+            ]);
+            let api = deposit_wallet_test_api();
+            let rows = api
+                .get_current_rewards_markets_api_at(
+                    format!("{base}/rewards/markets/current").as_str(),
+                    false,
+                )
+                .await
+                .expect("all pages");
+            let ids: Vec<&str> = rows.iter().map(|r| r.condition_id.as_str()).collect();
+            assert_eq!(ids, vec!["0x01", "0x02", "0x03", "0x04"]);
+            assert_eq!(rows[2].total_daily_rate, Some(90.0));
+            assert_eq!(server.join().expect("server").len(), 3);
+        });
+    }
+
+    #[test]
+    fn clob_current_rewards_fails_when_a_later_page_fails() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let (base, server) = spawn_canned_http_server(vec![
+                (
+                    "GET /rewards/markets/current?sponsored=true ",
+                    200,
+                    r#"{"data":[{"condition_id":"0x01","total_daily_rate":5}],"next_cursor":"NTAw"}"#
+                        .to_string(),
+                ),
+                (
+                    "GET /rewards/markets/current?sponsored=true&next_cursor=NTAw ",
+                    500,
+                    r#"{"error":"boom"}"#.to_string(),
+                ),
+            ]);
+            let api = deposit_wallet_test_api();
+            let err = api
+                .get_current_rewards_markets_api_at(
+                    format!("{base}/rewards/markets/current").as_str(),
+                    true,
+                )
+                .await
+                .expect_err("a failed page must not return a partial list");
+            assert!(err.to_string().contains("500"), "{err:#}");
+            server.join().expect("server");
+        });
+    }
+
+    #[test]
+    fn gamma_reward_discovery_requests_v1_and_v2_markets() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let (base, server) = spawn_canned_http_server(vec![(
+                "GET /markets/keyset?",
+                200,
+                r#"{"markets":[{"conditionId":"0x023fac02","slug":"highest-temperature-in-munich-on-december-3-2026-0c","version":"v2","rewardsMinSize":50,"rewardsMaxSpread":4.5,"clobRewards":[{"rewardsDailyRate":90}]}]}"#
+                    .to_string(),
+            )]);
+            let api = PolymarketApi::new(
+                base.clone(),
+                "https://clob.polymarket.com".to_string(),
+                None,
+                None,
+                None,
+                None,
+                Some(0),
+            );
+            let _ = api.get_rewards_markets_gamma(100, 1).await;
+            let seen = server.join().expect("server");
+            let request_line = seen[0].lines().next().unwrap_or_default().to_string();
+            assert!(request_line.contains("version=v1"), "{request_line}");
+            assert!(request_line.contains("version=v2"), "{request_line}");
+        });
     }
 
     #[test]

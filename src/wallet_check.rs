@@ -3,9 +3,15 @@
 //! Reads the same env/config as a normal start, places no orders, sends no transactions and
 //! prints exactly one line of JSON to stdout:
 //! `{"ok","version","wallet_type","signer","funder","clob_auth","collateral_usd","approvals":{"complete","missing"},"relayer_key","errors"}`.
-//! Exit codes: 0 ready, 2 runs but setup incomplete (missing approvals, or a Proxy/Safe/Deposit
-//! wallet without a relayer key), 1 error (bad config, auth failed, a check could not run).
-//! Secrets never appear in the output.
+//! Exit codes: 0 ready, 2 runs but setup incomplete (missing approvals, a Proxy/Safe/Deposit
+//! wallet without a relayer key, or a RELAYER_API_KEY_ADDRESS that is not the signer, reported in
+//! `errors`), 1 error (bad config, auth failed, a check could not run).
+//! Secrets never appear in the output. It never sends an approval: the bot sends missing ones at
+//! startup (EVPOLY_AUTO_APPROVE).
+//!
+//! It runs beside a live bot (the desktop starts it in the profile data dir with env only and no
+//! config.json): it reads the config without writing it, and it returns before history.toml,
+//! events.jsonl, tracking.db, data dirs, locks or the admin API exist.
 
 use crate::api::PolymarketApi;
 use crate::config::{Args, Config};
@@ -56,6 +62,9 @@ pub struct WalletCheckReport {
     /// "present" | "missing"
     pub relayer_key: String,
     pub errors: Vec<String>,
+    /// One of `errors` is the RELAYER_API_KEY_ADDRESS mismatch, which is a setup issue (exit 2).
+    #[serde(skip)]
+    pub relayer_address_mismatch: bool,
 }
 
 impl Default for WalletCheckReport {
@@ -71,17 +80,24 @@ impl Default for WalletCheckReport {
             approvals: WalletCheckApprovals::default(),
             relayer_key: "missing".to_string(),
             errors: Vec::new(),
+            relayer_address_mismatch: false,
         }
     }
 }
 
 impl WalletCheckReport {
-    /// 1 when any check failed or could not run, else 2 when approvals are missing or a
-    /// Proxy/Safe/Deposit wallet has no relayer key, else 0.
+    /// 1 when any check failed or could not run, else 2 when approvals are missing, a
+    /// Proxy/Safe/Deposit wallet has no relayer key or its RELAYER_API_KEY_ADDRESS is not the
+    /// signer, else 0.
     pub fn exit_code(&self) -> i32 {
-        if !self.errors.is_empty() || self.clob_auth != "ok" {
+        let blocking_errors = self
+            .errors
+            .len()
+            .saturating_sub(usize::from(self.relayer_address_mismatch));
+        if blocking_errors > 0 || self.clob_auth != "ok" {
             EXIT_ERROR
-        } else if !self.approvals.complete
+        } else if self.relayer_address_mismatch
+            || !self.approvals.complete
             || (self.wallet_type != "eoa" && self.relayer_key != "present")
         {
             EXIT_SETUP_INCOMPLETE
@@ -137,6 +153,24 @@ fn secret_values(config: &Config) -> Vec<String> {
     secrets
 }
 
+/// Error text when a Proxy/Safe/Deposit wallet's RELAYER_API_KEY_ADDRESS is not the signer
+/// (Polymarket issues the Relayer API key to the signer address). An EOA does not use the key.
+pub fn relayer_address_mismatch_error(
+    wallet_type: &str,
+    signer: &str,
+    relayer_key_address: Option<&str>,
+) -> Option<String> {
+    let relayer_key_address = relayer_key_address?;
+    if wallet_type == "eoa" || signer.is_empty() || relayer_key_address.eq_ignore_ascii_case(signer)
+    {
+        return None;
+    }
+    Some(format!(
+        "RELAYER_API_KEY_ADDRESS {} is not the signer address {}; use the Relayer API key created for this signer (polymarket.com > Settings > API Keys)",
+        relayer_key_address, signer
+    ))
+}
+
 /// Runs the read-only wallet check for `argv` (the process arguments, `--wallet-check`
 /// included) and returns the JSON line and the exit code.
 pub async fn run(argv: Vec<String>) -> (String, i32) {
@@ -150,7 +184,8 @@ pub async fn run(argv: Vec<String>) -> (String, i32) {
             return report.finish(&[]);
         }
     };
-    let config = match Config::load(&args.config) {
+    // Read-only: no config.json is created (env-only when it is missing).
+    let config = match Config::load_read_only(&args.config) {
         Ok(config) => config,
         Err(error) => {
             report
@@ -189,6 +224,16 @@ pub async fn run(argv: Vec<String>) -> (String, i32) {
                 .errors
                 .push(format!("wallet configuration: {:#}", error));
             return report.finish(&secrets);
+        }
+    }
+    if let Ok(relayer_key_address) = api.relayer_api_key_address() {
+        if let Some(error) = relayer_address_mismatch_error(
+            report.wallet_type.as_str(),
+            report.signer.as_str(),
+            relayer_key_address.as_deref(),
+        ) {
+            report.errors.push(error);
+            report.relayer_address_mismatch = true;
         }
     }
 
@@ -388,5 +433,97 @@ mod tests {
         assert!(!line.contains(key.trim_start_matches("0x")));
         assert!(!line.contains(relayer));
         assert!(line.contains("<redacted>"));
+    }
+
+    #[test]
+    fn relayer_key_address_other_than_the_signer_is_a_setup_error() {
+        let signer = "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf";
+        let other = "0x1111111111111111111111111111111111111111";
+        for wallet_type in ["proxy", "safe", "deposit"] {
+            assert!(relayer_address_mismatch_error(wallet_type, signer, Some(other)).is_some());
+            // Any hex case of the signer matches.
+            assert!(relayer_address_mismatch_error(
+                wallet_type,
+                signer,
+                Some(signer.to_ascii_lowercase().as_str())
+            )
+            .is_none());
+            assert!(relayer_address_mismatch_error(wallet_type, signer, None).is_none());
+        }
+        // An EOA does not use the relayer key.
+        assert!(relayer_address_mismatch_error("eoa", signer, Some(other)).is_none());
+
+        let mut report = ready_report("deposit");
+        report.errors.push(
+            relayer_address_mismatch_error("deposit", signer, Some(other)).expect("mismatch"),
+        );
+        report.relayer_address_mismatch = true;
+        assert_eq!(report.exit_code(), EXIT_SETUP_INCOMPLETE);
+        let (line, code) = report.clone().finish(&[]);
+        assert_eq!(code, EXIT_SETUP_INCOMPLETE);
+        let value: Value = serde_json::from_str(&line).expect("json");
+        assert_eq!(value["ok"], Value::Bool(false));
+        assert!(value["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("RELAYER_API_KEY_ADDRESS"));
+        // The flag is not part of the JSON contract.
+        assert!(value.get("relayer_address_mismatch").is_none());
+
+        // Any other error still means exit 1.
+        report.errors.push("CLOB authentication failed".to_string());
+        assert_eq!(report.exit_code(), EXIT_ERROR);
+    }
+
+    #[test]
+    fn wallet_check_without_config_json_reads_env_and_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "evpoly-wallet-check-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config_path = dir.join("config.json");
+
+        // The desktop sets POLY_* env and never writes config.json: loading must not create it.
+        let config = Config::load_read_only(&config_path).expect("env-only config");
+        assert!(!config.polymarket.gamma_api_url.is_empty());
+        assert!(!config_path.exists(), "load_read_only created config.json");
+
+        // End to end without network: with no key in the environment the check stops at the
+        // wallet configuration (exit 1) and still creates no file. Skipped when this process
+        // has wallet env or a local .env, which would make it reach the network.
+        let has_wallet_env = [
+            "POLY_PRIVATE_KEY",
+            "RELAYER_API_KEY",
+            "RELAYER_API_KEY_ADDRESS",
+        ]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some());
+        if !has_wallet_env && !std::path::Path::new(".env").exists() {
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            let (line, code) = rt.block_on(run(vec![
+                "evpoly-bot".to_string(),
+                WALLET_CHECK_ARG.to_string(),
+                "--config".to_string(),
+                config_path.to_string_lossy().to_string(),
+            ]));
+            assert_eq!(code, EXIT_ERROR);
+            let value: Value = serde_json::from_str(&line).expect("json");
+            assert!(value["errors"][0]
+                .as_str()
+                .unwrap()
+                .contains("POLY_PRIVATE_KEY"));
+            assert!(!config_path.exists(), "--wallet-check created config.json");
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read temp dir")
+            .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+            .collect();
+        assert!(leftovers.is_empty(), "files created: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

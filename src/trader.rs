@@ -7651,10 +7651,7 @@ impl Trader {
 
             // Only check trades that have limit sell orders placed
             // This includes both regular limit sell orders and opposite token limit sell orders
-            let market_end = Self::market_end_timestamp(&trade);
-            if !trade.limit_sell_orders_placed
-                || chrono::Utc::now().timestamp().max(0) as u64 >= market_end
-            {
+            if !trade.limit_sell_orders_placed {
                 continue;
             }
 
@@ -7673,10 +7670,6 @@ impl Trader {
 
             // If balance dropped to 0 (or near 0), a sell order filled
             if last_balance > 0.000001 && current_balance < 0.000001 {
-                // The market may have closed during the balance read.
-                if chrono::Utc::now().timestamp().max(0) as u64 >= market_end {
-                    continue;
-                }
                 // Determine if this is an opposite token trade
                 let is_opposite_token = key.contains("_opposite_");
                 let trade_description = if is_opposite_token {

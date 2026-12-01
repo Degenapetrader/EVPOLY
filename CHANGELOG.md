@@ -10,7 +10,7 @@
 - Standard V1 merges and redemptions now pay pUSD through CtfCollateralAdapter. A failed market lookup stops a single submission and refuses a batch merge. The sweep then merges per condition.
 - The approval check counts a pUSD allowance only when it is effectively unlimited. Before sending approvals, an EOA tries another RPC if a gas estimate, fee estimate or balance read fails or times out. All sends and receipts use the RPC that passed those checks.
 - Relayer requests from the same bot share a nonce lock through confirmation. Mixed-case wallet addresses require a valid checksum, and `--wallet-check` rejects a deposit wallet address that matches its signer.
-- Portfolio sync and the sell monitor keep held positions on ended markets for settlement when their balance reads zero.
+- Portfolio sync keeps held positions on ended markets for settlement when their balance reads zero.
 - Polymarket's AutoRedeemer collects V2 winnings. A V2 winner is booked only once its wallet has the AutoRedeemer approval; until then it stays pending. V2 token IDs are matched numerically against the CLOB market, and an unlisted token stays unresolved.
 - Wallet position scans request 1,000 rows per page from Polymarket Data API v2. Premarket take-profit requests positions for the one condition it needs.
 - WebSocket subscriptions use Eastern Time for the previous, current and next four-hour Up/Down windows. MM Sport holder analysis skips exit timing when the market end date has no time of day.

@@ -196,6 +196,16 @@ pub fn generate_env_file(
         env_map.insert(k.clone(), v.clone());
     }
 
+    if profile.signature_type == 0 {
+        for key in [
+            "POLY_PROXY_WALLET_ADDRESS",
+            "POLY_DEPOSIT_WALLET_ADDRESS",
+            "POLY_FUNDER_WALLET_ADDRESS",
+        ] {
+            env_map.insert(key.into(), String::new());
+        }
+    }
+
     for key in OBSOLETE_PREMARKET_REMOTE_ALPHA_KEYS {
         env_map.remove(key);
     }
@@ -295,10 +305,18 @@ fn build_config_json(profile: &Profile) -> serde_json::Value {
         bool_from_config(&profile.strategy_config, "POLY_ENABLE_SOLANA_TRADING", true);
     let enable_xrp = bool_from_config(&profile.strategy_config, "POLY_ENABLE_XRP_TRADING", true);
     let funder_wallet = profile.primary_wallet_address();
-    let legacy_proxy_wallet = if profile.signature_type == 3 {
-        funder_wallet.clone()
-    } else {
-        profile.proxy_wallet_address.clone()
+    let (legacy_proxy_wallet, deposit_wallet, funder_wallet) = match profile.signature_type {
+        0 => ("", "", ""),
+        3 => (
+            funder_wallet.as_str(),
+            profile.deposit_wallet_address.as_str(),
+            funder_wallet.as_str(),
+        ),
+        _ => (
+            profile.proxy_wallet_address.as_str(),
+            profile.deposit_wallet_address.as_str(),
+            funder_wallet.as_str(),
+        ),
     };
 
     serde_json::json!({
@@ -310,7 +328,7 @@ fn build_config_json(profile: &Profile) -> serde_json::Value {
             "api_passphrase": "",
             "private_key": "",
             "proxy_wallet_address": legacy_proxy_wallet,
-            "deposit_wallet_address": profile.deposit_wallet_address.clone(),
+            "deposit_wallet_address": deposit_wallet,
             "funder_wallet_address": funder_wallet,
             "signature_type": profile.signature_type
         },
@@ -541,6 +559,37 @@ mod tests {
 
         assert!(!content.contains("EVPOLY_REMOTE_PREMARKET_ALPHA_URL="));
         assert!(!content.contains("EVPOLY_REMOTE_PREMARKET_ALPHA_TOKEN="));
+
+        let _ = std::fs::remove_file(env_path);
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn eoa_profile_clears_wallet_aliases_in_env_and_config() {
+        let mut profile = sample_profile();
+        profile.signature_type = 0;
+        profile.deposit_wallet_address = "0x3333333333333333333333333333333333333333".to_string();
+        profile.strategy_config = serde_json::json!({"POLY_PROXY_WALLET_ADDRESS": "stale"});
+        profile.sizing_config = serde_json::json!({"POLY_DEPOSIT_WALLET_ADDRESS": "stale"});
+        let secrets = HashMap::from([("POLY_FUNDER_WALLET_ADDRESS".into(), "stale".into())]);
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "evpoly-config-io-eoa-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let env_path = generate_env_file(&profile, &secrets, &temp_dir).expect("generate env");
+        let content = std::fs::read_to_string(&env_path).expect("read env");
+        let env = super::parse_env_template(&content);
+        assert_eq!(env["POLY_SIGNATURE_TYPE"], "0");
+        assert_eq!(env["POLY_PROXY_WALLET_ADDRESS"], "");
+        assert_eq!(env["POLY_DEPOSIT_WALLET_ADDRESS"], "");
+        assert_eq!(env["POLY_FUNDER_WALLET_ADDRESS"], "");
+
+        let config = build_config_json(&profile);
+        assert_eq!(config["polymarket"]["proxy_wallet_address"], "");
+        assert_eq!(config["polymarket"]["deposit_wallet_address"], "");
+        assert_eq!(config["polymarket"]["funder_wallet_address"], "");
 
         let _ = std::fs::remove_file(env_path);
         let _ = std::fs::remove_dir_all(temp_dir);

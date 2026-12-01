@@ -15,6 +15,11 @@ Older entries may reference env keys that were removed in later commits.
 
 ## Change Log
 
+### 2026-12-01 — v2.7.0 deposit wallet on-chain actions, V2 settlement, Data API v2
+- All strategies (settlement/redemption, all symbols/timeframes): Polymarket's AutoRedeemer collects Protocol V2 winnings, so the redeem and merge sweeps skip V2 conditions/position ids, and a V2 trade is no longer closed as `already_redeemed` at 0 USD when its outcome balance reads zero. It settles on the market result instead: the EXIT is booked at the resolved value and a V2 winner is recorded `not_required` / `v2_winner_polymarket_auto_redeem` with its payout (`src/trader.rs`, `src/api.rs`).
+- Deposit wallets (`POLY_SIGNATURE_TYPE=3`) now run V1 redeem, merge and USDC.e wrap as signed relayer `WALLET` batches (EIP-712 `DepositWallet` v1 domain, factory `0x00000000000Fb5C9ADea0298D729A0CB3823Cc07`) with the user's `RELAYER_API_KEY` / `RELAYER_API_KEY_ADDRESS`. Deposit wallet approvals stay check-only. V1 redeem/merge routing: standard markets use Conditional Tokens with USDC.e collateral; neg-risk markets use the NegRiskCtfCollateralAdapter `0xadA2005600Dec949baf300f4C6120000bDB6eAab` with pUSD (the retired adapter `0xd91E…` is refused by the relayer) (`src/api.rs`, `src/bin/wrap_pusd.rs`).
+- Data API v1 was retired (HTTP 410). Wallet positions, activity, and the `mm_sport_v1` holder-intel reads (market holders, wallet trades, closed positions) now use `/v2/positions`, `/v2/activity` and `/v2/trades` with cursor paging (`src/api.rs`, `src/mm_sport_holder_intel.rs`, `scripts/wallet_history_sync.py`, `scripts/fill_forensics.sh`).
+
 ### 2026-07-07
 - `premarket_v1` / `mm_sport_v1`: raised local GTD BUY expirations to Polymarket's current 185-second minimum (`src/api.rs`, `src/trader.rs`, `src/main.rs`, `src/mm/mod.rs`, `.env.example`, `.env.full.example`). Generic BUY/GTD order placement, Premarket ladder expiry calculation, and MM Sport quote expiry sampling/submission now clamp shorter saved/env values up to 185 seconds. MM Sport quote expiry defaults changed from `65..185` to `185..300` seconds so refreshed desktop profiles emit exchange-valid expirations.
 

@@ -103,7 +103,7 @@ bash scripts/verify_env_coverage.sh --env-file .env
 - Builder fees apply to all trades: 0.1% on both taker and maker fills.
 - Leave `POLY_BUILDER_CODE` blank unless you are intentionally testing an advanced override.
 - Builder fee rates are not configured locally. The CLOB validates the builder code and applies the active server-side rates at match time.
-- Gasless proxy/safe approvals, merge and redeem require the user's own `RELAYER_API_KEY` and `RELAYER_API_KEY_ADDRESS` from [Polymarket](https://polymarket.com/settings?tab=api-keys). These are separate from locally derived CLOB trading credentials.
+- Gasless merge, redeem and USDC.e wrap for proxy, safe and deposit wallets (plus proxy/safe approvals) require the user's own `RELAYER_API_KEY` and `RELAYER_API_KEY_ADDRESS` from [Polymarket](https://polymarket.com/settings?tab=api-keys). These are separate from locally derived CLOB trading credentials. Deposit wallet approvals are check-only: finish them on polymarket.com. Polymarket's AutoRedeemer collects Protocol V2 winnings, so the bot never redeems or merges V2 positions.
 - Discovery queries Polymarket directly. Premarket uses its existing local ladder policy; EVSnipe retains its existing Hit-market strategy.
 - Alpha hosts, EVPOLY AWS onboarding/signing and api-web/Magic wallet creation are no longer used. Import your existing signer private key; keep its matching wallet mode and funder address.
 - Endgame and EVCurve are retired, including for saved profiles. SessionBand remains disabled. Existing positions retain the existing close/redeem paths.

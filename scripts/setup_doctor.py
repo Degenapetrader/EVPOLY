@@ -134,7 +134,7 @@ def _collect_audit(env_path: Path) -> Dict[str, Any]:
         blocking_missing_labels.append("Deposit Wallet")
         manual_missing_labels.append("Deposit Wallet")
 
-    if signature_type in (1, 2) and not relayer_key:
+    if signature_type in (1, 2, 3) and not relayer_key:
         items.append(
             _status_item(
                 "RELAYER_API_KEY",
@@ -145,7 +145,7 @@ def _collect_audit(env_path: Path) -> Dict[str, Any]:
         )
         manual_missing_labels.append("Relayer API Key")
 
-    if signature_type in (1, 2) and not relayer_address:
+    if signature_type in (1, 2, 3) and not relayer_address:
         items.append(
             _status_item(
                 "RELAYER_API_KEY_ADDRESS",

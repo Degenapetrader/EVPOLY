@@ -1,8 +1,13 @@
-use crate::endgame_sweep::BookAskLevel;
 use crate::models::OrderBook;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BookAskLevel {
+    pub price: f64,
+    pub size: f64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndgameQuoteSource {

@@ -3411,23 +3411,27 @@ async fn discover_subscription_targets(
 async fn discover_updown_slug_targets(api: &PolymarketApi) -> (Vec<U256>, Vec<B256>, usize) {
     let now_ts = chrono::Utc::now().timestamp();
     let symbols = ["btc", "eth", "sol", "xrp"];
-    let windows = [
-        ("5m", 300_i64),
-        ("15m", 900_i64),
-        ("1h", 3_600_i64),
-        ("4h", 14_400_i64),
-    ];
-    let shifts = [-1_i64, 0_i64, 1_i64];
+    let mut windows = Vec::new();
+    for (label, step) in [("5m", 300_i64), ("15m", 900_i64), ("1h", 3_600_i64)] {
+        let open = now_ts.div_euclid(step) * step;
+        windows.push((
+            label,
+            [open.saturating_sub(step), open, open.saturating_add(step)],
+        ));
+    }
+    if let Some((open, close)) = crate::strategy::h4_period_bounds_for_timestamp(now_ts) {
+        if let Some((previous, _)) = crate::strategy::h4_period_bounds_for_timestamp(open - 1) {
+            windows.push(("4h", [previous, open, close]));
+        }
+    }
 
     let mut asset_ids: HashSet<U256> = HashSet::new();
     let mut market_ids: HashSet<B256> = HashSet::new();
     let mut tracked = 0usize;
 
     for symbol in symbols {
-        for (tf_label, step_sec) in windows {
-            let base_open = (now_ts.div_euclid(step_sec)) * step_sec;
-            for shift in shifts {
-                let open_ts = base_open.saturating_add(shift * step_sec);
+        for &(tf_label, opens) in &windows {
+            for open_ts in opens {
                 if open_ts <= 0 {
                     continue;
                 }

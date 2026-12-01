@@ -29,7 +29,7 @@ use alloy::primitives::Address as AlloyAddress;
 use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::Signer as _;
 use alloy::sol_types::{SolCall, SolStruct};
-use chrono::{SecondsFormat, TimeZone, Utc};
+use chrono::{TimeZone, Utc};
 use polymarket_client_sdk_v2::auth::state::Authenticated;
 use polymarket_client_sdk_v2::auth::{Credentials, LocalSigner, Normal};
 use polymarket_client_sdk_v2::clob::types::request::CancelMarketOrderRequest;
@@ -38,7 +38,10 @@ use polymarket_client_sdk_v2::clob::types::{
     Amount, AssetType, OrderType, Side, SignatureType, SignedOrder as ClobSignedOrder,
 };
 use polymarket_client_sdk_v2::clob::{Client as ClobClient, Config as ClobConfig};
-use polymarket_client_sdk_v2::{contract_config, derive_safe_wallet, ToQueryParams as _, POLYGON};
+use polymarket_client_sdk_v2::{
+    contract_config, derive_safe_wallet, is_v2_position_id, ToQueryParams as _, EXCHANGE_V3,
+    POLYGON,
+};
 
 // CTF (Conditional Token Framework) imports for redemption
 // Based on docs: https://docs.polymarket.com/developers/builders/relayer-client#redeem-positions
@@ -76,8 +79,82 @@ sol! {
     }
 }
 
-const AUTO_REDEEM_OPERATOR_ADDRESS: &str = "0x05cD9922A5d37faE921Fc5Dee280A9dBc4C3b393";
+const AUTO_REDEEM_OPERATOR_ADDRESS: &str = POLYMARKET_AUTO_REDEEMER_ADDRESS;
+
+/// Gamma list and slug filters return only CTF (v1) rows unless `version` is repeated for
+/// both protocols (docs.polymarket.com/market-data/discover-markets.md).
+pub const GAMMA_ALL_VERSIONS: [(&str, &str); 2] = [("version", "v1"), ("version", "v2")];
+
+/// Gamma `/events` and `/events/keyset` serve pages above 50 rows gzip-only; this runtime's HTTP
+/// client does not negotiate gzip, so keyset walks fetch at most 50 rows per request.
+const GAMMA_EVENTS_UNCOMPRESSED_PAGE_MAX: u32 = 50;
+
+/// Error context for a Gamma market row refused by version or outcome-id validation, as opposed
+/// to a row that only failed to deserialize. Such a market must not be traded.
+#[derive(Debug)]
+pub struct GammaIdsRejected;
+
+impl std::fmt::Display for GammaIdsRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Gamma market ids rejected")
+    }
+}
+
+/// Polymarket contracts a trading wallet must approve before it can trade CTF and Protocol V2
+/// markets (docs.polymarket.com/trading/wallets-auth.md, approvals; resources/contracts.md).
+/// At startup the bot sends any missing approval itself (EVPOLY_AUTO_APPROVE, default on).
+const POLYMARKET_POSITION_MANAGER_ADDRESS: &str = "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF";
+const POLYMARKET_AUTO_REDEEMER_ADDRESS: &str = "0xa1200000d0002264C9a1698e001292D00E1b00af";
+/// The approvals list on wallets-auth.md names Neg Risk Adapter 0xd91E...; neg-risk merge and
+/// redeem (trading/positions/manage.md) go through NegRiskCtfCollateralAdapter 0xadA2... (defined
+/// below). Wallets set up on polymarket.com hold pUSD and Conditional Tokens approvals for BOTH
+/// (read-only eth_call survey, 1 Dec 2026), so both are required and both are approved.
+const WALLET_APPROVAL_RPC_CALL_TIMEOUT: Duration = Duration::from_secs(8);
+/// Wait for one direct (EOA) approval transaction to be mined.
+const WALLET_APPROVAL_EOA_RECEIPT_TIMEOUT: Duration = Duration::from_secs(180);
 const POLYMARKET_PUSD_COLLATERAL_ADDRESS: &str = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB";
+/// Bridged USDC.e: the collateral of standard CTF positions and the only CollateralOnramp asset.
+const POLYMARKET_USDCE_COLLATERAL_ADDRESS: &str = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174";
+const POLYMARKET_CTF_COLLATERAL_ADAPTER_ADDRESS: &str =
+    "0xAdA100Db00Ca00073811820692005400218FcE1f";
+/// NegRiskCtfCollateralAdapter (docs.polymarket.com/trading/positions/manage): the relayer no
+/// longer accepts calls to the retired Neg Risk Adapter 0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296.
+const POLYMARKET_NEG_RISK_CTF_COLLATERAL_ADAPTER_ADDRESS: &str =
+    "0xadA2005600Dec949baf300f4C6120000bDB6eAab";
+/// Data API v1 retired on 2 Nov 2026 (HTTP 410); v2 reads send this user agent.
+const DATA_API_USER_AGENT: &str = "api-client/1.0";
+/// v2 `/v2/positions` field -> retired v1 `/positions` field still read by consumers.
+const DATA_API_V2_POSITION_V1_ALIASES: &[(&str, &str)] = &[
+    ("proxy_wallet", "proxyWallet"),
+    ("token_id", "asset"),
+    ("condition_id", "conditionId"),
+    ("current_size", "size"),
+    ("avg_price", "avgPrice"),
+    ("entry_cost_usdc", "initialValue"),
+    ("current_value", "currentValue"),
+    ("current_price", "curPrice"),
+    ("unrealized_pnl", "cashPnl"),
+    ("percent_pnl", "percentPnl"),
+    ("realized_pnl", "realizedPnl"),
+    ("negative_risk", "negativeRisk"),
+    ("event_id", "eventId"),
+    ("event_slug", "eventSlug"),
+    ("outcome_index", "outcomeIndex"),
+    ("opposite_outcome", "oppositeOutcome"),
+    ("opposite_token_id", "oppositeAsset"),
+    ("end_date", "endDate"),
+];
+/// v2 `/v2/activity` field -> retired v1 `/activity` field still read by consumers.
+const DATA_API_V2_ACTIVITY_V1_ALIASES: &[(&str, &str)] = &[
+    ("proxy_wallet", "proxyWallet"),
+    ("condition_id", "conditionId"),
+    ("token_id", "asset"),
+    ("usdc_size", "usdcSize"),
+    ("transaction_hash", "transactionHash"),
+    ("outcome_index", "outcomeIndex"),
+    ("event_slug", "eventSlug"),
+    ("profile_image", "profileImage"),
+];
 const USDC_BALANCE_CACHE_HIT_TTL_MS: i64 = 60_000;
 const USDC_BALANCE_CACHE_FALLBACK_TTL_MS: i64 = 180_000;
 const USDC_BALANCE_ALLOWANCE_UPDATE_TTL_MS: i64 = 30_000;
@@ -142,31 +219,46 @@ fn parse_rest_orderbook_timestamp_ms(value: Option<&Value>) -> Option<i64> {
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
-struct ActiveMarketsEventRow {
-    #[serde(default)]
-    markets: Vec<Market>,
-}
-
 fn active_markets_from_value(value: &Value) -> Result<Vec<Market>> {
+    // A row refused by version/outcome-id validation is skipped (fail closed for that market
+    // only); a row that does not deserialize still fails the page as before.
+    fn parse_row(row: &Value, out: &mut Vec<Market>) -> Result<()> {
+        match PolymarketApi::gamma_row_with_validated_ids(row.clone()) {
+            Ok(row) => out.push(
+                serde_json::from_value::<Market>(row)
+                    .context("Failed to parse active market row")?,
+            ),
+            Err(error) => warn!(
+                "Skipping Gamma market row slug={} (version/outcome ids rejected): {:#}",
+                row.get("slug").and_then(Value::as_str).unwrap_or("?"),
+                error
+            ),
+        }
+        Ok(())
+    }
+
     fn parse_events(events: &[Value]) -> Result<Vec<Market>> {
         let mut markets = Vec::new();
         for event_value in events {
-            let event: ActiveMarketsEventRow = serde_json::from_value(event_value.clone())
-                .context("Failed to parse active markets event row")?;
-            markets.extend(event.markets);
+            match event_value.get("markets") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(rows)) => {
+                    for row in rows {
+                        parse_row(row, &mut markets)?;
+                    }
+                }
+                Some(_) => anyhow::bail!("Failed to parse active markets event row"),
+            }
         }
         Ok(markets)
     }
 
     fn parse_markets(markets: &[Value]) -> Result<Vec<Market>> {
-        markets
-            .iter()
-            .cloned()
-            .map(|row| {
-                serde_json::from_value::<Market>(row).context("Failed to parse active market row")
-            })
-            .collect()
+        let mut out = Vec::with_capacity(markets.len());
+        for row in markets {
+            parse_row(row, &mut out)?;
+        }
+        Ok(out)
     }
 
     if let Some(events) = value.get("events").and_then(Value::as_array) {
@@ -390,7 +482,6 @@ struct LocalOrderPostStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OrderSubmitLane {
     Default,
-    Endgame,
 }
 
 #[derive(Debug, Clone)]
@@ -491,6 +582,8 @@ pub struct AutoRedeemApprovalStatus {
     pub account: String,
     pub ctf_contract: String,
     pub operator: String,
+    pub ctf_approved: bool,
+    pub position_manager_approved: bool,
     pub enabled: bool,
 }
 
@@ -553,6 +646,138 @@ struct GammaRewardAccumulator {
     max_rate_per_day: f64,
 }
 
+/// One approval a trading wallet needs before it can trade; every one of `spenders` must hold it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletApprovalRequirement {
+    /// Name reported in `missing` lists, e.g. "pUSD allowance: Polymarket V2 Exchange".
+    pub name: &'static str,
+    /// Short name of `token`, e.g. "pUSD", used in sent-approval logs.
+    pub token_name: &'static str,
+    /// The token contract that holds the approval (pUSD, Conditional Tokens, PositionManager).
+    pub token: AlloyAddress,
+    /// true: ERC-1155 `isApprovedForAll(wallet, spender)`; false: ERC-20
+    /// `allowance(wallet, spender) >= (U256::MAX >> 1)`.
+    pub operator_approval: bool,
+    /// (contract name, address) of each spender/operator.
+    pub spenders: Vec<(&'static str, AlloyAddress)>,
+}
+
+/// One missing approval as a call on the token contract: ERC-20 `approve(spender, max)` or
+/// ERC-1155 `setApprovalForAll(operator, true)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletApprovalCall {
+    /// The `WalletApprovalRequirement::name` this call satisfies.
+    pub requirement: &'static str,
+    pub token_name: &'static str,
+    pub token: AlloyAddress,
+    pub spender_name: &'static str,
+    pub spender: AlloyAddress,
+    pub operator_approval: bool,
+}
+
+impl WalletApprovalCall {
+    /// "pUSD -> Polymarket V2 Exchange", "Conditional Tokens -> NegRiskCtfCollateralAdapter", ...
+    pub fn contract_label(&self) -> String {
+        format!("{} -> {}", self.token_name, self.spender_name)
+    }
+
+    /// Hex calldata sent to `token`.
+    pub fn call_data(&self) -> String {
+        if self.operator_approval {
+            PolymarketApi::encode_set_approval_for_all_call_data(self.spender, true)
+        } else {
+            PolymarketApi::encode_erc20_approve_call_data(self.spender, U256::MAX)
+        }
+    }
+}
+
+/// Result of the read-only wallet approval check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletApprovalStatus {
+    /// The trading wallet that was checked (EIP-55).
+    pub account: String,
+    /// Names of the approvals that are missing; empty when the setup is complete.
+    pub missing: Vec<String>,
+    /// Each missing (token, spender) approval, in requirement order: what auto-approve sends.
+    pub missing_calls: Vec<WalletApprovalCall>,
+}
+
+impl WalletApprovalStatus {
+    pub fn complete(&self) -> bool {
+        self.missing.is_empty() && self.missing_calls.is_empty()
+    }
+}
+
+/// How the bot sends approvals for a wallet type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalletApprovalRoute {
+    /// Deposit Wallet (type 3): one signed relayer WALLET batch.
+    RelayerWalletBatch,
+    /// Proxy wallet (type 1): one relayer PROXY request.
+    RelayerProxy,
+    /// Safe wallet (type 2): one relayer SAFE (MultiSend) request.
+    RelayerSafe,
+    /// EOA (type 0): one direct transaction per approval, gas paid in POL by the signer.
+    DirectEoa,
+}
+
+impl WalletApprovalRoute {
+    /// Route for a `PolymarketApi::wallet_type_label`; None for an unknown wallet type.
+    pub fn for_wallet_type(wallet_type: &str) -> Option<Self> {
+        match wallet_type {
+            "deposit" => Some(Self::RelayerWalletBatch),
+            "proxy" => Some(Self::RelayerProxy),
+            "safe" => Some(Self::RelayerSafe),
+            "eoa" => Some(Self::DirectEoa),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RelayerWalletBatch => "relayer_wallet_batch",
+            Self::RelayerProxy => "relayer_proxy",
+            Self::RelayerSafe => "relayer_safe",
+            Self::DirectEoa => "direct_eoa",
+        }
+    }
+
+    /// Smart wallets submit through the Polymarket relayer, which needs the user's Relayer API
+    /// key (RELAYER_API_KEY + RELAYER_API_KEY_ADDRESS).
+    pub fn needs_relayer_key(self) -> bool {
+        !matches!(self, Self::DirectEoa)
+    }
+}
+
+/// What the startup wallet setup does with a completed approval check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WalletSetupPlan {
+    /// Every approval is in place: nothing is sent.
+    Complete,
+    /// EVPOLY_AUTO_APPROVE=false: report the missing approvals only.
+    CheckOnly,
+    /// A Proxy/Safe/Deposit wallet without a relayer key: report, send nothing.
+    MissingRelayerKey,
+    /// Unknown wallet type: report, send nothing.
+    Unsupported,
+    /// Send exactly these calls over `route`.
+    Send {
+        route: WalletApprovalRoute,
+        calls: Vec<WalletApprovalCall>,
+    },
+}
+
+/// Outcome of sending missing approvals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WalletApprovalSendOutcome {
+    Sent,
+    /// EOA without enough POL for the approval gas; nothing was sent.
+    InsufficientGas {
+        balance_wei: U256,
+        needed_wei: U256,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct WalletRedeemablePosition {
     pub condition_id: String,
@@ -567,7 +792,6 @@ pub struct PolymarketApi {
     mm_proxy_fallback_max: usize,
     http_read_semaphore: Arc<tokio::sync::Semaphore>,
     order_submit_semaphore: Arc<tokio::sync::Semaphore>,
-    endgame_order_submit_semaphore: Arc<tokio::sync::Semaphore>,
     mm_read_proxy_attempts: AtomicU64,
     mm_read_direct_attempts: AtomicU64,
     mm_read_proxy_successes: AtomicU64,
@@ -588,8 +812,12 @@ pub struct PolymarketApi {
     authenticated: Arc<tokio::sync::Mutex<bool>>,
     cached_clob_client: Arc<tokio::sync::Mutex<Option<Arc<ClobClientHandle>>>>,
     clob_client_build_lock: Arc<tokio::sync::Mutex<()>>,
+    relayer_nonce_lock: tokio::sync::Mutex<()>,
     clob_auth_backoff_state: Arc<tokio::sync::Mutex<ClobAuthBackoffState>>,
     cached_usdc_balance_allowance: Arc<tokio::sync::Mutex<Option<(Decimal, Decimal, i64)>>>,
+    /// pUSD allowance the CLOB reported for Exchange V3 (Protocol V2 markets), written with
+    /// `cached_usdc_balance_allowance`; `None` when the response had no Exchange V3 entry.
+    cached_usdc_exchange_v3_allowance: Arc<tokio::sync::Mutex<Option<Decimal>>>,
     usdc_balance_allowance_fetch_lock: Arc<tokio::sync::Mutex<()>>,
     usdc_balance_allowance_retry_after_ms: Arc<tokio::sync::Mutex<i64>>,
     usdc_balance_allowance_update_lock: Arc<tokio::sync::Mutex<()>>,
@@ -617,18 +845,45 @@ impl PolymarketApi {
         }
     }
 
-    fn fallback_order_id_from_signed_order(signed_order: &ClobSignedOrder) -> Option<String> {
-        let order = signed_order.payload.as_v2()?;
-        let config = contract_config(POLYGON, false)?;
-        let exchange = config.exchange_v2.unwrap_or(config.exchange);
-        let domain = Eip712Domain {
+    /// EIP-712 domain of a V2-format order: the CTF Exchange V2 (or its neg-risk twin) with
+    /// version "2", or Exchange V3 with version "3" for a Protocol V2 position ID. This is the same
+    /// rule the vendored SDK signer applies for every signature type.
+    fn order_v2_domain(neg_risk: bool, token_id: U256) -> Option<Eip712Domain> {
+        let config = contract_config(POLYGON, neg_risk)?;
+        let exchange = config.exchange_v2?;
+        let mut domain = Eip712Domain {
             name: Some(Cow::Borrowed("Polymarket CTF Exchange")),
             version: Some(Cow::Borrowed("2")),
             chain_id: Some(U256::from(POLYGON)),
             verifying_contract: Some(exchange),
             ..Eip712Domain::default()
         };
+        if is_v2_position_id(token_id) {
+            domain.version = Some(Cow::Borrowed("3"));
+            domain.verifying_contract = Some(EXCHANGE_V3);
+        }
+        Some(domain)
+    }
+
+    /// Local order hash used when a post response carries no orderID. `neg_risk` must be the
+    /// flag the order was signed with, so the hash matches the signed domain.
+    fn fallback_order_id_from_signed_order(
+        signed_order: &ClobSignedOrder,
+        neg_risk: bool,
+    ) -> Option<String> {
+        let order = signed_order.payload.as_v2()?;
+        let domain = Self::order_v2_domain(neg_risk, order.tokenId)?;
         Some(format!("{:#x}", order.eip712_signing_hash(&domain)))
+    }
+
+    /// Outcome-token asset type for CLOB balance/allowance requests: `CONDITIONAL-V2` for a
+    /// Polymarket Protocol V2 position ID, `CONDITIONAL` for a CTF token ID.
+    fn conditional_asset_type(token_id: U256) -> AssetType {
+        if is_v2_position_id(token_id) {
+            AssetType::ConditionalV2
+        } else {
+            AssetType::Conditional
+        }
     }
 
     fn posted_order_requires_order_id(effective_order_type: &str) -> bool {
@@ -834,9 +1089,6 @@ impl PolymarketApi {
                 1,
                 128,
             ))),
-            endgame_order_submit_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                Self::env_usize_clamped("EVPOLY_ENDGAME_SUBMIT_LANE_PERMITS", 1, 1, 16),
-            )),
             mm_read_proxy_attempts: AtomicU64::new(0),
             mm_read_direct_attempts: AtomicU64::new(0),
             mm_read_proxy_successes: AtomicU64::new(0),
@@ -855,10 +1107,12 @@ impl PolymarketApi {
             authenticated: Arc::new(tokio::sync::Mutex::new(false)),
             cached_clob_client: Arc::new(tokio::sync::Mutex::new(None)),
             clob_client_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            relayer_nonce_lock: tokio::sync::Mutex::new(()),
             clob_auth_backoff_state: Arc::new(tokio::sync::Mutex::new(
                 ClobAuthBackoffState::default(),
             )),
             cached_usdc_balance_allowance: Arc::new(tokio::sync::Mutex::new(None)),
+            cached_usdc_exchange_v3_allowance: Arc::new(tokio::sync::Mutex::new(None)),
             usdc_balance_allowance_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
             usdc_balance_allowance_retry_after_ms: Arc::new(tokio::sync::Mutex::new(0)),
             usdc_balance_allowance_update_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1200,6 +1454,29 @@ impl PolymarketApi {
 
     async fn invalidate_cached_usdc_balance_allowance(&self) {
         *self.cached_usdc_balance_allowance.lock().await = None;
+        *self.cached_usdc_exchange_v3_allowance.lock().await = None;
+    }
+
+    /// pUSD allowance that gates a BUY of `token_id`: the Exchange V3 entry for a Protocol V2
+    /// position ID when the CLOB reported one, otherwise the CTF exchange allowance.
+    async fn buy_collateral_allowance_for_token(
+        &self,
+        token_id: U256,
+        exchange_allowance: Decimal,
+    ) -> Decimal {
+        if !is_v2_position_id(token_id) {
+            return exchange_allowance;
+        }
+        match *self.cached_usdc_exchange_v3_allowance.lock().await {
+            Some(exchange_v3_allowance) => exchange_v3_allowance,
+            None => {
+                log::debug!(
+                    "CLOB collateral response has no Exchange V3 allowance entry; using the reported exchange allowance for V2 token {}",
+                    token_id
+                );
+                exchange_allowance
+            }
+        }
     }
 
     async fn set_usdc_balance_allowance_rate_limit_backoff(&self) -> i64 {
@@ -1411,6 +1688,7 @@ impl PolymarketApi {
         &self,
         required_usdc: Decimal,
         context_label: &str,
+        token_id: U256,
     ) -> Result<()> {
         if required_usdc <= Decimal::ZERO {
             anyhow::bail!(
@@ -1425,6 +1703,9 @@ impl PolymarketApi {
             .check_usdc_balance_allowance_inner(true)
             .await
             .with_context(|| format!("Failed to check pUSD collateral for {}", context_label))?;
+        let allowance = self
+            .buy_collateral_allowance_for_token(token_id, allowance)
+            .await;
 
         if balance < required_usdc_raw {
             anyhow::bail!(
@@ -1458,6 +1739,9 @@ impl PolymarketApi {
                     context_label
                 )
             })?;
+        let allowance_after = self
+            .buy_collateral_allowance_for_token(token_id, allowance_after)
+            .await;
         if balance_after < required_usdc_raw {
             anyhow::bail!(
                 "Insufficient pUSD balance for {} after sync. Required: ${:.2}, available: ${:.2}",
@@ -1468,8 +1752,13 @@ impl PolymarketApi {
         }
         if !Self::has_sufficient_buy_collateral_allowance(allowance_after, required_usdc_raw) {
             anyhow::bail!(
-                "Insufficient pUSD allowance for {} after sync. Required: ${:.2}, allowance: ${:.2}",
+                "Insufficient pUSD allowance for {} after sync (exchange={}). Required: ${:.2}, allowance: ${:.2}. Finish the approval prompts on polymarket.com.",
                 context_label,
+                if is_v2_position_id(token_id) {
+                    "Exchange V3"
+                } else {
+                    "CTF Exchange"
+                },
                 required_usdc,
                 allowance_after / Decimal::from(1_000_000u64)
             );
@@ -1694,29 +1983,14 @@ impl PolymarketApi {
         }))
     }
 
-    async fn build_proxy_relayer_request(
-        &self,
-        target_contract: AlloyAddress,
-        call_data_hex: &str,
-        metadata: &str,
-    ) -> Result<serde_json::Value> {
-        self.build_relayer_request_for_calls(
-            vec![(target_contract, call_data_hex.to_string())],
-            metadata,
-        )
-        .await
-    }
-
     fn resolve_relayer_wallet_mode(&self) -> Result<&'static str> {
         match self.signature_type {
             Some(2) => Ok("SAFE"),
             Some(1) => Ok("PROXY"),
             Some(0) => anyhow::bail!(
-                "Relayer redeem/merge is not supported when POLY_SIGNATURE_TYPE=0 (EOA). Use 1 (Proxy) or 2 (Safe)."
+                "Relayer redeem/merge is not supported when POLY_SIGNATURE_TYPE=0 (EOA). Use 1 (Proxy), 2 (Safe) or 3 (Deposit Wallet)."
             ),
-            Some(3) => anyhow::bail!(
-                "Relayer redeem/merge/wrap is not supported for POLY_SIGNATURE_TYPE=3 yet. Deposit wallets require signed WALLET batches."
-            ),
+            Some(3) => Ok("WALLET"),
             Some(other) => anyhow::bail!("Unsupported signature_type for relayer flow: {}", other),
             None => {
                 if self.has_deposit_wallet_fields() {
@@ -1729,8 +2003,21 @@ impl PolymarketApi {
         }
     }
 
+    /// Mixed-case wallet addresses must match their EIP-55 checksum.
     fn parse_configured_wallet_address(raw: &str, label: &str) -> Result<AlloyAddress> {
-        AlloyAddress::parse_checksummed(raw, None)
+        let trimmed = raw.trim();
+        let body = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        if body.bytes().any(|b| b.is_ascii_uppercase())
+            && body.bytes().any(|b| b.is_ascii_lowercase())
+        {
+            return AlloyAddress::parse_checksummed(format!("0x{body}"), None).map_err(|_| {
+                anyhow::anyhow!("{label} checksum does not match (check it for a typo)")
+            });
+        }
+        AlloyAddress::from_str(trimmed)
             .with_context(|| format!("Failed to parse {}: {}", label, raw))
     }
 
@@ -1749,30 +2036,32 @@ impl PolymarketApi {
         Ok(None)
     }
 
+    /// Deposit wallet (signature type 3) funder: POLY_DEPOSIT_WALLET_ADDRESS, with
+    /// POLY_FUNDER_WALLET_ADDRESS accepted as an alias. Both set to different wallets is refused.
     fn configured_deposit_funder_wallet_address(&self) -> Result<Option<AlloyAddress>> {
-        if let Some(raw) = self
-            .funder_wallet_address
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            return Ok(Some(Self::parse_configured_wallet_address(
-                raw,
-                "POLY_FUNDER_WALLET_ADDRESS",
-            )?));
+        let parse = |raw: Option<&str>, label: &str| -> Result<Option<AlloyAddress>> {
+            match raw.map(str::trim).filter(|v| !v.is_empty()) {
+                Some(raw) => Ok(Some(Self::parse_configured_wallet_address(raw, label)?)),
+                None => Ok(None),
+            }
+        };
+        let deposit = parse(
+            self.deposit_wallet_address.as_deref(),
+            "POLY_DEPOSIT_WALLET_ADDRESS",
+        )?;
+        let funder_alias = parse(
+            self.funder_wallet_address.as_deref(),
+            "POLY_FUNDER_WALLET_ADDRESS",
+        )?;
+        match (deposit, funder_alias) {
+            (Some(deposit), Some(alias)) if deposit != alias => anyhow::bail!(
+                "POLY_DEPOSIT_WALLET_ADDRESS ({}) and its alias POLY_FUNDER_WALLET_ADDRESS ({}) name different wallets; set one deposit wallet address",
+                deposit,
+                alias
+            ),
+            (Some(deposit), _) => Ok(Some(deposit)),
+            (None, alias) => Ok(alias),
         }
-        if let Some(raw) = self
-            .deposit_wallet_address
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            return Ok(Some(Self::parse_configured_wallet_address(
-                raw,
-                "POLY_DEPOSIT_WALLET_ADDRESS",
-            )?));
-        }
-        Ok(None)
     }
 
     fn has_deposit_wallet_fields(&self) -> bool {
@@ -1884,6 +2173,17 @@ impl PolymarketApi {
         Self::derive_proxy_wallet_address(owner, proxy_factory)
     }
 
+    /// The deposit wallet is always configured, never derived: wallets deployed before the
+    /// 29 Jun 2026 beacon upgrade use an undocumented UUPS init code.
+    fn resolve_deposit_wallet_address(&self) -> Result<AlloyAddress> {
+        self.configured_deposit_funder_wallet_address()?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "POLY_SIGNATURE_TYPE=3 relayer actions require POLY_DEPOSIT_WALLET_ADDRESS (or POLY_FUNDER_WALLET_ADDRESS)"
+                )
+            })
+    }
+
     fn parse_decimal_u256(raw: &str, label: &str) -> Result<U256> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -1950,6 +2250,76 @@ impl PolymarketApi {
         payload.extend_from_slice(&[0x19, 0x01]);
         payload.extend_from_slice(domain_separator.as_slice());
         payload.extend_from_slice(tx_struct_hash.as_slice());
+        keccak256(payload)
+    }
+
+    /// EIP-712 domain of a Polymarket Deposit Wallet batch: name "DepositWallet", version "1",
+    /// verifyingContract = the deposit wallet itself.
+    fn deposit_wallet_domain_separator(chain_id: u64, deposit_wallet: AlloyAddress) -> B256 {
+        let domain_typehash = keccak256(
+            "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+                .as_bytes(),
+        );
+        let name_hash = keccak256("DepositWallet".as_bytes());
+        let version_hash = keccak256("1".as_bytes());
+        let mut payload = Vec::with_capacity(32 * 5);
+        payload.extend_from_slice(domain_typehash.as_slice());
+        payload.extend_from_slice(name_hash.as_slice());
+        payload.extend_from_slice(version_hash.as_slice());
+        payload.extend_from_slice(&U256::from(chain_id).to_be_bytes::<32>());
+        payload.extend_from_slice(&Self::pad_address_32(deposit_wallet));
+        keccak256(payload)
+    }
+
+    fn deposit_wallet_call_struct_hash(target: AlloyAddress, call_data_hex: &str) -> Result<B256> {
+        let call_typehash = keccak256("Call(address target,uint256 value,bytes data)".as_bytes());
+        let call_data = hex::decode(call_data_hex.strip_prefix("0x").unwrap_or(call_data_hex))
+            .context("Failed to decode deposit wallet call data")?;
+        let data_hash = keccak256(call_data);
+        let mut payload = Vec::with_capacity(32 * 4);
+        payload.extend_from_slice(call_typehash.as_slice());
+        payload.extend_from_slice(&Self::pad_address_32(target));
+        payload.extend_from_slice(&U256::ZERO.to_be_bytes::<32>());
+        payload.extend_from_slice(data_hash.as_slice());
+        Ok(keccak256(payload))
+    }
+
+    fn deposit_wallet_batch_struct_hash(
+        deposit_wallet: AlloyAddress,
+        nonce: U256,
+        deadline: U256,
+        calls: &[(AlloyAddress, String)],
+    ) -> Result<B256> {
+        let batch_typehash = keccak256(
+            "Batch(address wallet,uint256 nonce,uint256 deadline,Call[] calls)Call(address target,uint256 value,bytes data)"
+                .as_bytes(),
+        );
+        let mut call_hashes = Vec::with_capacity(32 * calls.len());
+        for (target, call_data_hex) in calls {
+            call_hashes.extend_from_slice(
+                Self::deposit_wallet_call_struct_hash(*target, call_data_hex.as_str())?.as_slice(),
+            );
+        }
+        let calls_hash = keccak256(call_hashes);
+        let mut payload = Vec::with_capacity(32 * 5);
+        payload.extend_from_slice(batch_typehash.as_slice());
+        payload.extend_from_slice(&Self::pad_address_32(deposit_wallet));
+        payload.extend_from_slice(&nonce.to_be_bytes::<32>());
+        payload.extend_from_slice(&deadline.to_be_bytes::<32>());
+        payload.extend_from_slice(calls_hash.as_slice());
+        Ok(keccak256(payload))
+    }
+
+    fn deposit_wallet_batch_eip712_hash(
+        chain_id: u64,
+        deposit_wallet: AlloyAddress,
+        batch_struct_hash: B256,
+    ) -> B256 {
+        let domain_separator = Self::deposit_wallet_domain_separator(chain_id, deposit_wallet);
+        let mut payload = Vec::with_capacity(2 + 32 + 32);
+        payload.extend_from_slice(&[0x19, 0x01]);
+        payload.extend_from_slice(domain_separator.as_slice());
+        payload.extend_from_slice(batch_struct_hash.as_slice());
         keccak256(payload)
     }
 
@@ -2036,6 +2406,95 @@ impl PolymarketApi {
                     .or_else(|| v.as_u64().map(|n| n.to_string()))
             })
             .ok_or_else(|| anyhow::anyhow!("Relayer nonce response missing nonce: {}", payload))
+    }
+
+    fn relayer_nonce_from_payload(payload: &serde_json::Value) -> Option<String> {
+        payload.get("nonce").and_then(|v| {
+            v.as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
+    }
+
+    /// WALLET nonce for the signer. Uses the documented endpoint
+    /// (`GET /v1/account/transactions/params?address=<signer>&type=WALLET`, authenticated with
+    /// the user's Relayer API key) and falls back to `GET /nonce?address=<signer>&type=WALLET`,
+    /// the endpoint the official TS relayer client uses.
+    async fn fetch_relayer_wallet_nonce_at(
+        &self,
+        relayer_base_url: &str,
+        signer_address: &str,
+        relayer_api_key: &str,
+        relayer_api_key_address: &str,
+    ) -> Result<String> {
+        let base = relayer_base_url.trim_end_matches('/');
+        let documented_url = format!("{}/v1/account/transactions/params", base);
+        let documented: Result<String> = async {
+            let resp = self
+                .client
+                .get(documented_url.as_str())
+                .query(&[("address", signer_address), ("type", "WALLET")])
+                .header("RELAYER_API_KEY", relayer_api_key)
+                .header("RELAYER_API_KEY_ADDRESS", relayer_api_key_address)
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .context("Failed to request relayer WALLET params")?;
+            let status = resp.status();
+            let text = resp
+                .text()
+                .await
+                .context("Failed to read relayer WALLET params response")?;
+            if !status.is_success() {
+                anyhow::bail!(
+                    "Relayer WALLET params request failed (status {}): {}",
+                    status,
+                    text.chars().take(200).collect::<String>()
+                );
+            }
+            let payload: serde_json::Value = serde_json::from_str(text.as_str())
+                .context("Failed to parse relayer WALLET params JSON")?;
+            Self::relayer_nonce_from_payload(&payload).ok_or_else(|| {
+                anyhow::anyhow!("Relayer WALLET params response missing nonce: {}", payload)
+            })
+        }
+        .await;
+        match documented {
+            Ok(nonce) => Ok(nonce),
+            Err(documented_err) => {
+                warn!(
+                    "Relayer WALLET nonce via {} failed ({}); falling back to /nonce",
+                    documented_url, documented_err
+                );
+                let fallback_url = format!("{}/nonce", base);
+                let resp = self
+                    .client
+                    .get(fallback_url.as_str())
+                    .query(&[("address", signer_address), ("type", "WALLET")])
+                    .send()
+                    .await
+                    .context("Failed to request relayer nonce")?;
+                let status = resp.status();
+                let text = resp
+                    .text()
+                    .await
+                    .context("Failed to read relayer nonce response")?;
+                if !status.is_success() {
+                    anyhow::bail!(
+                        "Relayer WALLET nonce failed on both endpoints: {}; /nonce status {}: {}",
+                        documented_err,
+                        status,
+                        text.chars().take(200).collect::<String>()
+                    );
+                }
+                let payload: serde_json::Value = serde_json::from_str(text.as_str())
+                    .context("Failed to parse relayer nonce JSON")?;
+                Self::relayer_nonce_from_payload(&payload).ok_or_else(|| {
+                    anyhow::anyhow!("Relayer nonce response missing nonce: {}", payload)
+                })
+            }
+        }
     }
 
     async fn build_safe_relayer_request_for_calls(
@@ -2214,12 +2673,128 @@ impl PolymarketApi {
         }))
     }
 
+    /// Signs a Deposit Wallet `Batch` (EIP-712 digest, no EIP-191 prefix) and builds the
+    /// relayer `WALLET` submit body. Pure apart from signing so it can be checked against vectors.
+    async fn deposit_wallet_relayer_request_body(
+        signer: &PrivateKeySigner,
+        deposit_wallet: AlloyAddress,
+        nonce_str: &str,
+        deadline_secs: u64,
+        calls: Vec<(AlloyAddress, String)>,
+        metadata: &str,
+    ) -> Result<serde_json::Value> {
+        const DEPOSIT_WALLET_FACTORY: &str = "0x00000000000Fb5C9ADea0298D729A0CB3823Cc07";
+        if calls.is_empty() {
+            anyhow::bail!("Deposit wallet relayer request requires at least one call");
+        }
+        let factory = Self::parse_hex_address(DEPOSIT_WALLET_FACTORY)?;
+        let nonce_u256 = Self::parse_decimal_u256(nonce_str, "relayer wallet nonce")?;
+        let batch_struct_hash = Self::deposit_wallet_batch_struct_hash(
+            deposit_wallet,
+            nonce_u256,
+            U256::from(deadline_secs),
+            &calls,
+        )?;
+        let digest =
+            Self::deposit_wallet_batch_eip712_hash(POLYGON, deposit_wallet, batch_struct_hash);
+        let signature = signer
+            .sign_hash(&digest)
+            .await
+            .context("Failed to sign deposit wallet relayer batch hash")?;
+        let wallet_calls: Vec<serde_json::Value> = calls
+            .into_iter()
+            .map(|(target, call_data_hex)| {
+                serde_json::json!({
+                    "target": format!("{:#x}", target),
+                    "value": "0",
+                    "data": call_data_hex,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "type": "WALLET",
+            "from": format!("{:#x}", signer.address()),
+            "to": format!("{:#x}", factory),
+            "nonce": nonce_str.trim(),
+            "signature": signature.to_string(),
+            "depositWalletParams": {
+                "depositWallet": format!("{:#x}", deposit_wallet),
+                "deadline": deadline_secs.to_string(),
+                "calls": wallet_calls,
+            },
+            "metadata": metadata
+        }))
+    }
+
+    async fn build_deposit_wallet_relayer_request_for_calls(
+        &self,
+        calls: Vec<(AlloyAddress, String)>,
+        metadata: &str,
+    ) -> Result<serde_json::Value> {
+        const RELAYER_BASE_URL: &str = "https://relayer-v2.polymarket.com";
+        const WALLET_BATCH_DEADLINE_SECS: u64 = 600;
+        if calls.is_empty() {
+            anyhow::bail!("Deposit wallet relayer request requires at least one call");
+        }
+        // Fail before any nonce read or signature when the gasless path cannot be submitted.
+        let (relayer_api_key, relayer_api_key_address) =
+            self.relayer_api_key_primary_credentials()?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Deposit wallet on-chain actions (redeem/merge/wrap) need your Polymarket Relayer API key: set RELAYER_API_KEY and RELAYER_API_KEY_ADDRESS (polymarket.com > Settings > API Keys)"
+                )
+            })?;
+        let private_key = self.private_key.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("Private key required to build deposit wallet relayer request")
+        })?;
+        let signer = PrivateKeySigner::from_str(private_key)
+            .context("Failed to parse private key for deposit wallet relayer signing")?;
+        let from_hex = format!("{:#x}", signer.address());
+        if !relayer_api_key_address.eq_ignore_ascii_case(from_hex.as_str()) {
+            warn!(
+                "RELAYER_API_KEY_ADDRESS {} differs from the signer {}; Polymarket expects the deposit wallet owner's address",
+                relayer_api_key_address, from_hex
+            );
+        }
+        let deposit_wallet = self.resolve_deposit_wallet_address()?;
+        if deposit_wallet == signer.address() {
+            anyhow::bail!(
+                "POLY_DEPOSIT_WALLET_ADDRESS equals the signer address; set it to the deposit wallet shown on polymarket.com"
+            );
+        }
+        let nonce_str = self
+            .fetch_relayer_wallet_nonce_at(
+                RELAYER_BASE_URL,
+                from_hex.as_str(),
+                relayer_api_key.as_str(),
+                relayer_api_key_address.as_str(),
+            )
+            .await?;
+        let deadline_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .context("system clock before unix epoch")?
+            .as_secs()
+            .saturating_add(WALLET_BATCH_DEADLINE_SECS);
+        Self::deposit_wallet_relayer_request_body(
+            &signer,
+            deposit_wallet,
+            nonce_str.as_str(),
+            deadline_secs,
+            calls,
+            metadata,
+        )
+        .await
+    }
+
     async fn build_relayer_request_for_calls(
         &self,
         calls: Vec<(AlloyAddress, String)>,
         metadata: &str,
     ) -> Result<serde_json::Value> {
         match self.resolve_relayer_wallet_mode()? {
+            "WALLET" => {
+                self.build_deposit_wallet_relayer_request_for_calls(calls, metadata)
+                    .await
+            }
             "SAFE" => {
                 self.build_safe_relayer_request_for_calls(calls, metadata)
                     .await
@@ -2417,120 +2992,6 @@ impl PolymarketApi {
 
         requested_usdc_notional
             .round_dp_with_strategy(USDC_SCALE, RoundingStrategy::MidpointAwayFromZero)
-    }
-
-    fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-        while b != 0 {
-            let r = a % b;
-            a = b;
-            b = r;
-        }
-        a
-    }
-
-    fn pow10_u128(exp: u32) -> Option<u128> {
-        let mut value = 1_u128;
-        for _ in 0..exp {
-            value = value.checked_mul(10)?;
-        }
-        Some(value)
-    }
-
-    fn immediate_buy_legal_size_step_int(price: Decimal) -> Option<u128> {
-        if price <= Decimal::ZERO {
-            return None;
-        }
-        let normalized = price.normalize();
-        let price_int = u128::try_from(normalized.mantissa()).ok()?;
-        if price_int == 0 {
-            return None;
-        }
-        let required_divisor = Self::pow10_u128(normalized.scale().saturating_add(2))?;
-        let g = Self::gcd_u128(price_int, required_divisor).max(1);
-        Some(required_divisor / g)
-    }
-
-    fn floor_size_to_step(size: Decimal, step_int: u128) -> Decimal {
-        if size <= Decimal::ZERO || step_int == 0 {
-            return Decimal::ZERO;
-        }
-        let mut size_q = size.max(Decimal::ZERO).trunc_with_scale(4);
-        size_q.rescale(4);
-        let size_int = size_q.mantissa();
-        if size_int <= 0 {
-            return Decimal::ZERO;
-        }
-        let Ok(step_i128) = i128::try_from(step_int) else {
-            return Decimal::ZERO;
-        };
-        if step_i128 <= 0 {
-            return Decimal::ZERO;
-        }
-        let adjusted_int = (size_int / step_i128) * step_i128;
-        if adjusted_int <= 0 {
-            return Decimal::ZERO;
-        }
-        Decimal::from_i128_with_scale(adjusted_int, 4).normalize()
-    }
-
-    fn immediate_buy_amounts_within_precision(size: Decimal, price: Decimal) -> bool {
-        const TAKER_MAX_SCALE: u32 = 4;
-        const MAKER_MAX_SCALE: u32 = 2;
-        if size <= Decimal::ZERO || price <= Decimal::ZERO {
-            return false;
-        }
-        let taker = size.normalize();
-        if taker.scale() > TAKER_MAX_SCALE {
-            return false;
-        }
-        let maker = (size * price).normalize();
-        maker.scale() <= MAKER_MAX_SCALE
-    }
-
-    fn validate_immediate_buy_amounts_precision(size: Decimal, price: Decimal) -> Result<()> {
-        if Self::immediate_buy_amounts_within_precision(size, price) {
-            return Ok(());
-        }
-        let taker = size.normalize();
-        let maker = (size * price).normalize();
-        anyhow::bail!(
-            "Invalid immediate BUY amounts after quantization: size={} (scale={}), price={}, maker_notional={} (scale={}); requires taker<=4dp and maker<=2dp",
-            taker,
-            taker.scale(),
-            price.normalize(),
-            maker,
-            maker.scale()
-        );
-    }
-
-    fn quantize_buy_size_for_immediate_tif(size: Decimal, price: Decimal) -> Decimal {
-        if size <= Decimal::ZERO || price <= Decimal::ZERO {
-            return size;
-        }
-        let Some(step_int) = Self::immediate_buy_legal_size_step_int(price) else {
-            return size.trunc_with_scale(4).normalize();
-        };
-        Self::floor_size_to_step(size, step_int)
-    }
-
-    fn should_quantize_buy_size_for_order(
-        side: &Side,
-        order_type: &OrderType,
-        post_only: bool,
-    ) -> bool {
-        matches!(side, &Side::Buy)
-            && !post_only
-            && matches!(order_type, OrderType::FAK | OrderType::FOK)
-    }
-
-    fn should_use_endgame_share_market_builder(
-        submit_lane: OrderSubmitLane,
-        order_type: &OrderType,
-        side: &Side,
-    ) -> bool {
-        submit_lane == OrderSubmitLane::Endgame
-            && matches!(order_type, OrderType::FAK | OrderType::FOK)
-            && matches!(side, Side::Buy)
     }
 
     fn prewarm_token_cache_max() -> usize {
@@ -2741,7 +3202,7 @@ impl PolymarketApi {
         tag_slug: Option<&str>,
     ) -> Result<Vec<Market>> {
         let url = format!("{}/events/keyset", self.gamma_url);
-        let page_limit = limit.clamp(1, 500);
+        let page_limit = limit.clamp(1, GAMMA_EVENTS_UNCOMPRESSED_PAGE_MAX);
         let requested_limit = usize::try_from(limit).ok().unwrap_or(usize::MAX);
         let mut rows_to_skip = usize::try_from(offset).ok().unwrap_or(0);
         let mut all_markets = Vec::new();
@@ -2758,6 +3219,12 @@ impl PolymarketApi {
                 ("closed".to_string(), "false".to_string()),
                 ("limit".to_string(), page_limit.to_string()),
             ];
+            // List filters return only CTF (v1) rows unless both versions are requested.
+            query.extend(
+                GAMMA_ALL_VERSIONS
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string())),
+            );
             if let Some(tag_slug) = tag_slug.as_ref() {
                 query.push(("tag_slug".to_string(), tag_slug.clone()));
             }
@@ -3153,59 +3620,104 @@ impl PolymarketApi {
         Ok((deduped, fetch_report))
     }
 
-    /// Load current reward configs from the CLOB rewards API.
+    /// Load current reward configs from the CLOB rewards API, walking every page
+    /// (`next_cursor`; 500 rows per page, 18 pages on 1 Dec 2026; the last page answers
+    /// `next_cursor: "LTE="`). A failed page fails the whole read.
     pub async fn get_current_rewards_markets_api(
         &self,
         sponsored: bool,
     ) -> Result<Vec<RewardsMarketEntry>> {
-        let url = "https://clob.polymarket.com/rewards/markets/current";
-        let sponsored_value = if sponsored { "true" } else { "false" };
-        let response = self
-            .send_readonly_get_with_proxy_fallback(|client| {
-                client
-                    .get(url)
-                    .header("User-Agent", "Mozilla/5.0 EVPoly")
-                    .query(&[("sponsored", sponsored_value)])
-            })
-            .await
-            .context("Failed to fetch CLOB current rewards markets")?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .context("Failed to read CLOB current rewards body")?;
-        if !status.is_success() {
-            anyhow::bail!(
-                "Failed to fetch CLOB current rewards markets (status {}): {}",
-                status,
-                body
-            );
-        }
-        let payload: Value = serde_json::from_str(&body)
-            .with_context(|| format!("Failed to parse CLOB current rewards body: {}", body))?;
-        let rows = payload
-            .as_array()
-            .cloned()
-            .or_else(|| payload.get("data").and_then(Value::as_array).cloned())
-            .or_else(|| payload.get("markets").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
+        self.get_current_rewards_markets_api_at(
+            "https://clob.polymarket.com/rewards/markets/current",
+            sponsored,
+        )
+        .await
+    }
 
+    async fn get_current_rewards_markets_api_at(
+        &self,
+        url: &str,
+        sponsored: bool,
+    ) -> Result<Vec<RewardsMarketEntry>> {
+        const MAX_PAGES: usize = 200;
+        let sponsored_value = if sponsored { "true" } else { "false" };
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for row in rows {
-            let Some(entry) = rewards_market_entry_from_value(&row) else {
-                continue;
-            };
-            let key = if !entry.condition_id.trim().is_empty() {
-                entry.condition_id.trim().to_ascii_lowercase()
-            } else {
-                entry.market_slug.trim().to_ascii_lowercase()
-            };
-            if key.is_empty() || !seen.insert(key) {
-                continue;
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        for _ in 0..MAX_PAGES {
+            let response = self
+                .send_readonly_get_with_proxy_fallback(|client| {
+                    let request = client
+                        .get(url)
+                        .header("User-Agent", "Mozilla/5.0 EVPoly")
+                        .query(&[("sponsored", sponsored_value)]);
+                    match cursor.as_deref() {
+                        Some(cursor) => request.query(&[("next_cursor", cursor)]),
+                        None => request,
+                    }
+                })
+                .await
+                .context("Failed to fetch CLOB current rewards markets")?;
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .context("Failed to read CLOB current rewards body")?;
+            if !status.is_success() {
+                anyhow::bail!(
+                    "Failed to fetch CLOB current rewards markets (status {}): {}",
+                    status,
+                    body
+                );
             }
-            out.push(entry);
+            let payload: Value = serde_json::from_str(&body)
+                .with_context(|| format!("Failed to parse CLOB current rewards body: {}", body))?;
+            let rows = payload
+                .as_array()
+                .cloned()
+                .or_else(|| payload.get("data").and_then(Value::as_array).cloned())
+                .or_else(|| payload.get("markets").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+
+            for row in rows {
+                let Some(entry) = rewards_market_entry_from_value(&row) else {
+                    continue;
+                };
+                let key = if !entry.condition_id.trim().is_empty() {
+                    entry.condition_id.trim().to_ascii_lowercase()
+                } else {
+                    entry.market_slug.trim().to_ascii_lowercase()
+                };
+                if key.is_empty() || !seen.insert(key) {
+                    continue;
+                }
+                out.push(entry);
+            }
+
+            let next = payload
+                .get("next_cursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && *v != "LTE=" && *v != "null");
+            let Some(next) = next else {
+                return Ok(out);
+            };
+            if !seen_cursors.insert(next.to_string()) {
+                warn!(
+                    "CLOB current rewards repeated cursor {}; using {} rows",
+                    next,
+                    out.len()
+                );
+                return Ok(out);
+            }
+            cursor = Some(next.to_string());
         }
+        warn!(
+            "CLOB current rewards exceeded {} pages; using {} rows",
+            MAX_PAGES,
+            out.len()
+        );
         Ok(out)
     }
 
@@ -3314,8 +3826,11 @@ impl PolymarketApi {
                 params.push(("after_cursor".to_string(), cursor.clone()));
             }
 
+            // Without `version` Gamma lists only CTF (v1) markets; V2 reward markets need both.
             let response = self
-                .send_readonly_get_with_proxy_fallback(|client| client.get(&url).query(&params))
+                .send_readonly_get_with_proxy_fallback(|client| {
+                    client.get(&url).query(&params).query(&GAMMA_ALL_VERSIONS)
+                })
                 .await
                 .context("Failed to fetch Gamma reward markets via keyset")?;
             let status = response.status();
@@ -3438,27 +3953,43 @@ impl PolymarketApi {
             .client
             .get(&direct_url)
             .query(&[("slug", slug), ("limit", "1")])
+            .query(&GAMMA_ALL_VERSIONS)
             .send()
             .await
         {
             if response.status().is_success() {
                 if let Ok(json) = response.json::<Value>().await {
-                    let first_market = json
+                    let rows = json
                         .get("markets")
                         .or_else(|| json.get("data"))
                         .and_then(|d| d.as_array())
-                        .and_then(|arr| arr.first())
-                        .or_else(|| json.as_array().and_then(|arr| arr.first()));
-                    if let Some(market_json) = first_market {
-                        if let Ok(market) = Self::parse_market_from_gamma_value(market_json.clone())
-                        {
-                            return Ok(market);
+                        .or_else(|| json.as_array());
+                    // Only the row for the requested slug answers this lookup.
+                    let market_json = rows.into_iter().flatten().find(|row| {
+                        row.get("slug")
+                            .and_then(Value::as_str)
+                            .is_some_and(|found| found.eq_ignore_ascii_case(slug))
+                    });
+                    if let Some(market_json) = market_json {
+                        match Self::parse_market_from_gamma_value(market_json.clone()) {
+                            Ok(market) => return Ok(market),
+                            // Version or outcome-id validation failed: fail closed.
+                            Err(error) if Self::is_gamma_ids_rejected(&error) => {
+                                return Err(error);
+                            }
+                            Err(_) => {}
                         }
                     }
                 }
             }
         }
         self.get_market_from_event_slug(slug, None).await
+    }
+
+    /// True when `error` refused a Gamma row by version or outcome-id validation
+    /// (`GammaIdsRejected`); such a market must not be read again from another source.
+    pub fn is_gamma_ids_rejected(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<GammaIdsRejected>().is_some()
     }
 
     /// Get a market from an event slug, optionally matching a specific market slug inside that event.
@@ -3501,8 +4032,10 @@ impl PolymarketApi {
                 markets.first()
             };
             if let Some(market_json) = selected {
-                if let Ok(market) = Self::parse_market_from_gamma_value(market_json.clone()) {
-                    return Ok(market);
+                match Self::parse_market_from_gamma_value(market_json.clone()) {
+                    Ok(market) => return Ok(market),
+                    Err(error) if Self::is_gamma_ids_rejected(&error) => return Err(error),
+                    Err(_) => {}
                 }
             }
             if let Some(target_slug) = market_slug {
@@ -3517,8 +4050,148 @@ impl PolymarketApi {
         anyhow::bail!("Invalid market response format: no markets array found")
     }
 
+    /// Outcome ids to trade for one Gamma market row, chosen by its `version` as in
+    /// docs.polymarket.com/migrate/polymarket-v2/api-integrations.md ("Choose the ID field by
+    /// `version`", "Reject missing or unsupported versions, unmatched outcomes, and missing or
+    /// non-decimal IDs"). Returns the row's ids as canonical decimals, one per outcome label:
+    /// - "v2": `positionIds`: V2 position IDs whose outcome index (low byte) is their list
+    ///   position and whose condition word (low byte cleared) is the row's `conditionId`; a
+    ///   present `clobTokenIds` must list the same IDs in the same order.
+    /// - "v1", or no `version` field (older captures): `clobTokenIds`, distinct decimal CTF
+    ///   token IDs; `None` when the row has none.
+    ///
+    /// Anything else fails closed, including `version: null`. A "v1" row's own `positionIds`
+    /// (migration IDs) are never used.
+    pub fn gamma_v2_position_ids(
+        version: Option<&Value>,
+        condition_id: &Value,
+        outcomes: &Value,
+        clob_token_ids: &Value,
+        position_ids: &Value,
+    ) -> Result<Option<Vec<String>>> {
+        let decode = |value: &Value| -> Option<Vec<String>> {
+            match value {
+                Value::String(text) => serde_json::from_str(text).ok(),
+                Value::Array(_) => serde_json::from_value(value.clone()).ok(),
+                _ => None,
+            }
+        };
+        // A non-empty list of distinct decimal U256 IDs; hex, empty, overflowing, repeated or
+        // undecodable IDs fail.
+        let parse_ids = |value: &Value, field: &str| -> Result<Vec<U256>> {
+            let ids =
+                decode(value).with_context(|| format!("Gamma {field} is not a list of strings"))?;
+            anyhow::ensure!(!ids.is_empty(), "Gamma {field} is empty");
+            let mut parsed: Vec<U256> = Vec::with_capacity(ids.len());
+            for id in &ids {
+                anyhow::ensure!(
+                    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()),
+                    "Gamma {field} id {id:?} is not decimal"
+                );
+                let number = id
+                    .parse::<U256>()
+                    .with_context(|| format!("Gamma {field} id {id} is not a U256"))?;
+                anyhow::ensure!(!parsed.contains(&number), "Gamma {field} repeats id {id}");
+                parsed.push(number);
+            }
+            Ok(parsed)
+        };
+        let ids = match version.map(|version| (version, version.as_str())) {
+            Some((_, Some("v2"))) => {
+                let ids = parse_ids(position_ids, "positionIds")?;
+                // Gamma serves the condition as bytes32 (bytes31 right-padded with a zero byte).
+                let condition = condition_id
+                    .as_str()
+                    .and_then(|id| id.strip_prefix("0x"))
+                    .and_then(|id| hex::decode(id).ok())
+                    .and_then(|bytes| match bytes.len() {
+                        32 => Some(U256::from_be_slice(&bytes)),
+                        31 => Some(U256::from_be_slice(&bytes) << 8),
+                        _ => None,
+                    })
+                    .context("Gamma v2 market has no hex conditionId")?;
+                for (index, id) in ids.iter().enumerate() {
+                    anyhow::ensure!(
+                        is_v2_position_id(*id)
+                            && (*id & U256::from(0xff_u64)) == U256::from(index as u64)
+                            && ((*id >> 8) << 8) == condition,
+                        "Gamma v2 positionIds are not one position per outcome of the row's condition"
+                    );
+                }
+                if !clob_token_ids.is_null() {
+                    anyhow::ensure!(
+                        parse_ids(clob_token_ids, "clobTokenIds")? == ids,
+                        "Gamma v2 clobTokenIds differ from positionIds"
+                    );
+                }
+                ids
+            }
+            None | Some((_, Some("v1"))) => {
+                if clob_token_ids.is_null() {
+                    return Ok(None);
+                }
+                let ids = parse_ids(clob_token_ids, "clobTokenIds")?;
+                anyhow::ensure!(
+                    !ids.iter().any(|id| is_v2_position_id(*id)),
+                    "Gamma CTF market has a V2 position id in clobTokenIds"
+                );
+                ids
+            }
+            Some((other, _)) => anyhow::bail!("unsupported Gamma market version {other}"),
+        };
+        let labels = decode(outcomes).context("Gamma market has no outcomes list")?;
+        anyhow::ensure!(
+            labels.len() == ids.len(),
+            "Gamma market has {} ids for {} outcomes",
+            ids.len(),
+            labels.len()
+        );
+        let mut seen = HashSet::new();
+        for label in &labels {
+            // Compared without any whitespace and case-folded ("New York" == "newyork").
+            let label = label
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_lowercase();
+            anyhow::ensure!(
+                !label.is_empty() && seen.insert(label),
+                "Gamma outcome labels {labels:?} are empty or repeated"
+            );
+        }
+        Ok(Some(ids.iter().map(U256::to_string).collect()))
+    }
+
+    /// A Gamma market row whose `clobTokenIds` is replaced by the ids `gamma_v2_position_ids`
+    /// validated for its version (V2 rows: `positionIds`), serialized as Gamma's JSON string.
+    /// Errors carry `GammaIdsRejected`.
+    fn gamma_row_with_validated_ids(mut row: Value) -> Result<Value> {
+        let Some(obj) = row.as_object_mut() else {
+            return Err(
+                anyhow::anyhow!("Gamma market row is not an object").context(GammaIdsRejected)
+            );
+        };
+        let ids = Self::gamma_v2_position_ids(
+            obj.get("version"),
+            obj.get("conditionId").unwrap_or(&Value::Null),
+            obj.get("outcomes").unwrap_or(&Value::Null),
+            obj.get("clobTokenIds").unwrap_or(&Value::Null),
+            obj.get("positionIds").unwrap_or(&Value::Null),
+        )
+        .context(GammaIdsRejected)?;
+        // The validated list is the row's only outcome id source.
+        obj.remove("tokens");
+        if let Some(ids) = ids {
+            obj.insert(
+                "clobTokenIds".to_string(),
+                Value::String(serde_json::to_string(&ids)?),
+            );
+        }
+        Ok(row)
+    }
+
     fn parse_market_from_gamma_value(market_json: Value) -> Result<Market> {
-        let mut normalized = market_json;
+        let mut normalized = Self::gamma_row_with_validated_ids(market_json)?;
         if let Some(obj) = normalized.as_object_mut() {
             if let Some(clob_ids) = obj.get("clobTokenIds").cloned() {
                 if clob_ids.is_array() {
@@ -4014,346 +4687,138 @@ impl PolymarketApi {
         }
     }
 
-    fn timeframe_seconds_for_proxy_resolution(timeframe: &str) -> Option<u64> {
-        match timeframe.trim().to_ascii_lowercase().as_str() {
-            "5m" => Some(300),
-            "15m" => Some(900),
-            "1h" => Some(3_600),
-            "4h" => Some(14_400),
-            "1d" | "d1" | "24h" | "daily" => Some(86_400),
-            _ => None,
-        }
-    }
-
-    async fn fetch_coinbase_open_close(
-        &self,
-        symbol: &str,
-        timeframe: &str,
-        period_open_ts: u64,
-        period_close_ts: u64,
-    ) -> Result<Option<(f64, f64)>> {
-        let Some(granularity) = Self::coinbase_granularity_for_proxy_resolution(timeframe) else {
+    /// Settlement fallback for crypto Up/Down markets when CLOB winner flags are delayed.
+    /// Reads Polymarket's own result for `market_slug` from Gamma (`/events/slug/<slug>`):
+    /// the final `outcomePrices` once the market is closed and resolved, otherwise the
+    /// Chainlink start/final prices Polymarket publishes in `eventMetadata`
+    /// (`priceToBeat`, `finalPrice`; Up when final >= start). Returns `Some(true)` when Up
+    /// won, `Some(false)` when Down won and `None` when Polymarket has no answer yet.
+    /// Never uses exchange candles: callers keep waiting for the CLOB winner instead.
+    pub async fn fetch_gamma_updown_outcome(&self, market_slug: &str) -> Result<Option<bool>> {
+        let slug = market_slug.trim();
+        if slug.is_empty()
+            || !slug
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
             return Ok(None);
-        };
-
-        let start_iso =
-            Self::coinbase_query_timestamp(period_open_ts).context("invalid coinbase start ts")?;
-        let end_iso =
-            Self::coinbase_query_timestamp(period_close_ts).context("invalid coinbase end ts")?;
-        let product = format!("{}-USD", symbol.trim().to_ascii_uppercase());
-        let url = format!(
-            "https://api.exchange.coinbase.com/products/{}/candles",
-            product
-        );
-        let cache_bust = Utc::now().timestamp_millis().to_string();
-
+        }
+        let url = format!("{}/events/slug/{}", self.gamma_url, slug);
         let response = self
             .client
             .get(&url)
-            .header(
-                reqwest::header::USER_AGENT,
-                "EVPOLY/1.0 (+https://www.evplus.ai)",
-            )
-            .header(reqwest::header::CACHE_CONTROL, "no-cache")
-            .query(&[
-                ("granularity", granularity.to_string()),
-                ("start", start_iso),
-                ("end", end_iso),
-                ("_", cache_bust),
-            ])
             .send()
             .await
-            .with_context(|| format!("coinbase candles request failed product={}", product))?;
+            .with_context(|| format!("gamma event request failed slug={}", slug))?;
         let status = response.status();
-        let body = response
-            .text()
-            .await
-            .context("coinbase candles body read failed")?;
-        if !status.is_success() {
-            anyhow::bail!(
-                "coinbase candles status={} product={} body={}",
-                status,
-                product,
-                body
-            );
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
         }
-
-        let rows: Vec<Vec<Value>> = serde_json::from_str(&body)
-            .with_context(|| format!("coinbase candles parse failed body={}", body))?;
-        Ok(Self::coinbase_open_close_from_candle_rows(
-            rows,
-            period_open_ts as i64,
-            period_close_ts as i64,
+        if !status.is_success() {
+            anyhow::bail!("gamma event status={} slug={}", status, slug);
+        }
+        let event: Value = response
+            .json()
+            .await
+            .with_context(|| format!("gamma event parse failed slug={}", slug))?;
+        Ok(Self::gamma_updown_outcome_from_event(
+            &event,
+            slug,
+            Utc::now().timestamp(),
         ))
     }
 
-    fn coinbase_open_close_from_candle_rows(
-        rows: Vec<Vec<Value>>,
-        start_ts: i64,
-        end_ts: i64,
-    ) -> Option<(f64, f64)> {
-        if rows.is_empty() {
-            return None;
-        }
-
-        let mut candles: Vec<(i64, f64, f64)> = Vec::new(); // (open_ts, open, close)
-        for row in rows {
-            if row.len() < 5 {
-                continue;
-            }
-            let open_ts = row.first().and_then(Value::as_i64);
-            let open_px = row.get(3).and_then(Value::as_f64);
-            let close_px = row.get(4).and_then(Value::as_f64);
-            if let (Some(ts), Some(open), Some(close)) = (open_ts, open_px, close_px) {
-                if open.is_finite() && close.is_finite() && open > 0.0 && close > 0.0 {
-                    candles.push((ts, open, close));
-                }
-            }
-        }
-        if candles.is_empty() {
-            return None;
-        }
-        candles.sort_by_key(|row| row.0);
-
-        let mut in_window = candles
-            .into_iter()
-            .filter(|(ts, _, _)| *ts >= start_ts && *ts < end_ts)
-            .collect::<Vec<_>>();
-        if in_window.is_empty() {
-            return None;
-        }
-        in_window.sort_by_key(|row| row.0);
-        let open_px = in_window
-            .iter()
-            .find(|(ts, _, _)| *ts == start_ts)
-            .map(|row| row.1);
-        let close_px = in_window.last().map(|row| row.2);
-        open_px.zip(close_px)
-    }
-
-    fn coinbase_granularity_for_proxy_resolution(timeframe: &str) -> Option<u64> {
-        match timeframe.trim().to_ascii_lowercase().as_str() {
-            "5m" | "15m" | "1h" | "4h" => Some(60),
-            // Daily EVcurve periods are noon-to-noon ET, so compose from 1h buckets
-            // instead of relying on exchange-native daily alignment.
-            "1d" | "d1" | "24h" | "daily" => Some(3_600),
-            _ => None,
-        }
-    }
-
-    fn coinbase_query_timestamp(ts: u64) -> Result<String> {
-        let dt = Utc
-            .timestamp_opt(ts as i64, 0)
-            .single()
-            .ok_or_else(|| anyhow::anyhow!("invalid timestamp"))?;
-        Ok(dt.to_rfc3339_opts(SecondsFormat::Secs, true))
-    }
-
-    fn binance_interval_for_proxy_resolution(
-        symbol: &str,
-        timeframe: &str,
-    ) -> Option<(&'static str, u64)> {
-        let timeframe = timeframe.trim().to_ascii_lowercase();
-        if symbol.trim().eq_ignore_ascii_case("HYPE") {
-            return match timeframe.as_str() {
-                "5m" | "15m" | "1h" | "4h" => Some(("1m", 60)),
-                "1d" | "d1" | "24h" | "daily" => Some(("1h", 3_600)),
+    /// Pure parser behind [`Self::fetch_gamma_updown_outcome`]. Only markets whose outcomes
+    /// are exactly Up and Down qualify; anything ambiguous returns `None`.
+    pub fn gamma_updown_outcome_from_event(
+        event: &Value,
+        market_slug: &str,
+        now_ts: i64,
+    ) -> Option<bool> {
+        fn string_array(value: Option<&Value>) -> Option<Vec<String>> {
+            match value? {
+                Value::Array(items) => items
+                    .iter()
+                    .map(|item| match item {
+                        Value::String(s) => Some(s.trim().to_string()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+                    .collect(),
+                Value::String(raw) => serde_json::from_str::<Vec<String>>(raw)
+                    .ok()
+                    .map(|items| items.into_iter().map(|s| s.trim().to_string()).collect()),
                 _ => None,
-            };
+            }
         }
-        match timeframe.as_str() {
-            "5m" | "15m" => Some(("1s", 1)),
-            "1h" | "4h" => Some(("1m", 60)),
-            "1d" | "d1" | "24h" | "daily" => Some(("1h", 3_600)),
-            _ => None,
-        }
-    }
-
-    async fn fetch_binance_open_close(
-        &self,
-        symbol: &str,
-        timeframe: &str,
-        period_open_ts: u64,
-        period_close_ts: u64,
-    ) -> Result<Option<(f64, f64)>> {
-        let Some((interval, interval_secs)) =
-            Self::binance_interval_for_proxy_resolution(symbol, timeframe)
-        else {
-            return Ok(None);
-        };
-        let normalized_symbol = symbol.trim().to_ascii_uppercase();
-        let pair = format!("{}USDT", normalized_symbol);
-        let url = if normalized_symbol == "HYPE" {
-            "https://fapi.binance.com/fapi/v1/klines"
-        } else {
-            "https://api.binance.com/api/v3/klines"
-        };
-        let start_ms = (period_open_ts as i64).saturating_mul(1_000);
-        let end_ms = (period_close_ts as i64).saturating_mul(1_000);
-        let period_secs = period_close_ts.saturating_sub(period_open_ts).max(1);
-        let limit = period_secs
-            .saturating_div(interval_secs.max(1))
-            .saturating_add(2)
-            .clamp(2, 1_000);
-
-        let response = self
-            .client
-            .get(url)
-            .query(&[
-                ("symbol", pair.clone()),
-                ("interval", interval.to_string()),
-                ("startTime", start_ms.to_string()),
-                ("endTime", end_ms.to_string()),
-                ("limit", limit.to_string()),
-            ])
-            .send()
-            .await
-            .with_context(|| format!("binance kline request failed symbol={}", pair))?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .context("binance kline body read failed")?;
-        if !status.is_success() {
-            anyhow::bail!(
-                "binance klines status={} symbol={} body={}",
-                status,
-                pair,
-                body
-            );
+        fn positive_finite(value: Option<&Value>) -> Option<f64> {
+            let parsed = match value? {
+                Value::Number(n) => n.as_f64(),
+                Value::String(s) => s.trim().parse::<f64>().ok(),
+                _ => None,
+            }?;
+            (parsed.is_finite() && parsed > 0.0).then_some(parsed)
         }
 
-        let rows: Vec<Vec<Value>> = serde_json::from_str(&body)
-            .with_context(|| format!("binance klines parse failed body={}", body))?;
-        Ok(Self::binance_open_close_from_kline_rows(
-            rows, start_ms, end_ms,
-        ))
-    }
+        let markets = event.get("markets")?.as_array()?;
+        let market = markets
+            .iter()
+            .find(|m| {
+                m.get("slug")
+                    .and_then(Value::as_str)
+                    .is_some_and(|slug| slug.trim().eq_ignore_ascii_case(market_slug.trim()))
+            })
+            .or_else(|| (markets.len() == 1).then(|| &markets[0]))?;
 
-    fn binance_open_close_from_kline_rows(
-        rows: Vec<Vec<Value>>,
-        start_ms: i64,
-        end_ms: i64,
-    ) -> Option<(f64, f64)> {
-        if rows.is_empty() {
+        let outcomes = string_array(market.get("outcomes"))?;
+        if outcomes.len() != 2 {
             return None;
         }
+        let up_idx = outcomes.iter().position(|o| o.eq_ignore_ascii_case("up"))?;
+        let down_idx = outcomes
+            .iter()
+            .position(|o| o.eq_ignore_ascii_case("down"))?;
 
-        let mut parsed: Vec<(i64, f64, f64)> = Vec::new(); // (open_ms, open, close)
-        for row in rows {
-            if row.len() < 5 {
-                continue;
-            }
-            let open_ms = row.first().and_then(Value::as_i64);
-            let open_px = row
-                .get(1)
-                .and_then(Value::as_str)
-                .and_then(|v| v.parse::<f64>().ok());
-            let close_px = row
-                .get(4)
-                .and_then(Value::as_str)
-                .and_then(|v| v.parse::<f64>().ok());
-            if let (Some(ts), Some(open), Some(close)) = (open_ms, open_px, close_px) {
-                if open.is_finite() && close.is_finite() && open > 0.0 && close > 0.0 {
-                    parsed.push((ts, open, close));
+        // 1) Final settlement prices once Polymarket closed and resolved the market.
+        let closed = market
+            .get("closed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let resolved = market
+            .get("umaResolutionStatus")
+            .and_then(Value::as_str)
+            .is_some_and(|status| status.trim().eq_ignore_ascii_case("resolved"));
+        if closed && resolved {
+            if let Some(prices) = string_array(market.get("outcomePrices")) {
+                let price_at = |idx: usize| {
+                    prices
+                        .get(idx)
+                        .and_then(|raw| raw.parse::<f64>().ok())
+                        .filter(|p| p.is_finite())
+                };
+                match (price_at(up_idx), price_at(down_idx)) {
+                    (Some(up), Some(down)) if up == 1.0 && down == 0.0 => return Some(true),
+                    (Some(up), Some(down)) if up == 0.0 && down == 1.0 => return Some(false),
+                    _ => {}
                 }
             }
         }
-        if parsed.is_empty() {
+
+        // 2) Chainlink start/final prices published by Polymarket after the window ends.
+        //    Up/Down markets resolve Up when final >= start (a tie is Up).
+        let end_ts = market
+            .get("endDate")
+            .or_else(|| event.get("endDate"))
+            .and_then(Value::as_str)
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw.trim()).ok())
+            .map(|dt| dt.timestamp())?;
+        if now_ts < end_ts {
             return None;
         }
-        parsed.sort_by_key(|row| row.0);
-        let mut in_window = parsed
-            .into_iter()
-            .filter(|(open_ms, _, _)| *open_ms >= start_ms && *open_ms < end_ms)
-            .collect::<Vec<_>>();
-        if in_window.is_empty() {
-            return None;
-        }
-        in_window.sort_by_key(|row| row.0);
-        let open_px = in_window
-            .iter()
-            .find(|(open_ms, _, _)| *open_ms == start_ms)
-            .map(|row| row.1);
-        let close_px = in_window.last().map(|row| row.2);
-        open_px.zip(close_px)
-    }
-
-    pub async fn fetch_coinbase_period_open_price(
-        &self,
-        symbol: &str,
-        timeframe: &str,
-        period_open_ts: u64,
-    ) -> Result<Option<f64>> {
-        let Some(period_secs) = Self::timeframe_seconds_for_proxy_resolution(timeframe) else {
-            return Ok(None);
-        };
-        let period_close_ts = period_open_ts.saturating_add(period_secs);
-        if period_close_ts <= period_open_ts {
-            return Ok(None);
-        }
-        Ok(self
-            .fetch_coinbase_open_close(symbol, timeframe, period_open_ts, period_close_ts)
-            .await?
-            .map(|(open_px, _)| open_px))
-    }
-
-    pub async fn fetch_binance_period_open_price(
-        &self,
-        symbol: &str,
-        timeframe: &str,
-        period_open_ts: u64,
-    ) -> Result<Option<f64>> {
-        let Some(period_secs) = Self::timeframe_seconds_for_proxy_resolution(timeframe) else {
-            return Ok(None);
-        };
-        let period_close_ts = period_open_ts.saturating_add(period_secs);
-        if period_close_ts <= period_open_ts {
-            return Ok(None);
-        }
-        Ok(self
-            .fetch_binance_open_close(symbol, timeframe, period_open_ts, period_close_ts)
-            .await?
-            .map(|(open_px, _)| open_px))
-    }
-
-    /// Fallback proxy resolver for up/down markets when CLOB winner flags are delayed.
-    /// Returns `Some(true)` if proxy close > proxy open (UP wins), `Some(false)` for DOWN,
-    /// and `None` when data is unavailable or flat.
-    pub async fn infer_updown_outcome_from_proxy_candle(
-        &self,
-        symbol: &str,
-        timeframe: &str,
-        period_open_ts: u64,
-    ) -> Result<Option<bool>> {
-        let Some(period_seconds) = Self::timeframe_seconds_for_proxy_resolution(timeframe) else {
-            return Ok(None);
-        };
-        let period_close_ts = period_open_ts.saturating_add(period_seconds);
-        if period_close_ts <= period_open_ts {
-            return Ok(None);
-        }
-
-        let source_tf = timeframe.trim().to_ascii_lowercase();
-        let maybe_open_close = if matches!(source_tf.as_str(), "1h" | "1d" | "d1" | "24h" | "daily")
-        {
-            self.fetch_binance_open_close(symbol, timeframe, period_open_ts, period_close_ts)
-                .await?
-        } else {
-            self.fetch_coinbase_open_close(symbol, timeframe, period_open_ts, period_close_ts)
-                .await?
-        };
-
-        let Some((open_px, close_px)) = maybe_open_close else {
-            return Ok(None);
-        };
-        if !open_px.is_finite() || !close_px.is_finite() || open_px <= 0.0 || close_px <= 0.0 {
-            return Ok(None);
-        }
-        if (close_px - open_px).abs() <= 1e-12 {
-            return Ok(None);
-        }
-        Ok(Some(close_px > open_px))
+        let metadata = event.get("eventMetadata")?;
+        let price_to_beat = positive_finite(metadata.get("priceToBeat"))?;
+        let final_price = positive_finite(metadata.get("finalPrice"))?;
+        Some(final_price >= price_to_beat)
     }
 
     fn best_bid_ask_from_orderbook(
@@ -4427,18 +4892,6 @@ impl PolymarketApi {
             order,
             PlaceOrderMetadataPolicy::default().skip_buy_collateral_preflight(),
             OrderSubmitLane::Default,
-        )
-        .await
-    }
-
-    pub async fn place_order_with_timing_cached_metadata_only_endgame(
-        &self,
-        order: &OrderRequest,
-    ) -> Result<(OrderResponse, PlaceOrderTiming)> {
-        self.place_order_with_timing_with_metadata_policy(
-            order,
-            PlaceOrderMetadataPolicy::cached_only().skip_buy_collateral_preflight(),
-            OrderSubmitLane::Endgame,
         )
         .await
     }
@@ -4792,16 +5245,6 @@ impl PolymarketApi {
             .copied()
     }
 
-    pub async fn prewarm_endgame_submit_path(&self, condition_id: &str) -> Result<()> {
-        let condition_id = condition_id.trim();
-        if condition_id.is_empty() {
-            anyhow::bail!("condition_id is required for Endgame submit path prewarm");
-        }
-        let _ = self.get_or_create_clob_client().await?;
-        let _ = self.get_clob_fee_model(condition_id).await?;
-        Ok(())
-    }
-
     async fn tick_metadata_retry_after_ms(&self, token_id: &str) -> Option<i64> {
         let token_retry_after_ms = self
             .tick_metadata_retry_after_ms_by_token
@@ -4946,7 +5389,7 @@ impl PolymarketApi {
         submit_lane: OrderSubmitLane,
     ) -> Result<(OrderResponse, PlaceOrderHandleTiming)> {
         let mut prepared = self
-            .build_and_sign_order_with_handle(handle, order, metadata_policy, submit_lane)
+            .build_and_sign_order_with_handle(handle, order, metadata_policy)
             .await?;
         let post_started = Instant::now();
         let mut post_stats = LocalOrderPostStats::default();
@@ -4986,12 +5429,7 @@ impl PolymarketApi {
                         );
                         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                         prepared = self
-                            .build_and_sign_order_with_handle(
-                                handle,
-                                order,
-                                metadata_policy,
-                                submit_lane,
-                            )
+                            .build_and_sign_order_with_handle(handle, order, metadata_policy)
                             .await
                             .context(
                                 "Failed to rebuild order for local order post rate-limit retry",
@@ -5121,7 +5559,6 @@ impl PolymarketApi {
                     handle,
                     order,
                     PlaceOrderMetadataPolicy::default(),
-                    OrderSubmitLane::Default,
                 )
                 .await?;
             prepared_orders_meta.push((
@@ -5330,19 +5767,12 @@ impl PolymarketApi {
         post_stats: &mut LocalOrderPostStats,
         submit_lane: OrderSubmitLane,
     ) -> Result<polymarket_client_sdk_v2::clob::types::response::PostOrderResponse> {
-        let semaphore = if submit_lane == OrderSubmitLane::Endgame
-            && Self::env_bool("EVPOLY_ENDGAME_SUBMIT_LANE_ENABLE", true)
-        {
-            self.endgame_order_submit_semaphore.clone()
-        } else {
-            self.order_submit_semaphore.clone()
-        };
+        let semaphore = self.order_submit_semaphore.clone();
         let _order_permit = semaphore.acquire_owned().await.map_err(|_| {
             anyhow::anyhow!(
                 "{} order submit concurrency limiter closed",
                 match submit_lane {
                     OrderSubmitLane::Default => "default",
-                    OrderSubmitLane::Endgame => "endgame",
                 }
             )
         })?;
@@ -5385,7 +5815,6 @@ impl PolymarketApi {
         handle: &ClobClientHandle,
         order: &OrderRequest,
         metadata_policy: PlaceOrderMetadataPolicy,
-        submit_lane: OrderSubmitLane,
     ) -> Result<PreparedSignedOrder> {
         let side = match order.side.as_str() {
             "BUY" => Side::Buy,
@@ -5398,7 +5827,7 @@ impl PolymarketApi {
 
         let price = rust_decimal::Decimal::from_str(&order.price)
             .context(format!("Failed to parse price: {}", order.price))?;
-        let mut size = rust_decimal::Decimal::from_str(&order.size)
+        let size = rust_decimal::Decimal::from_str(&order.size)
             .context(format!("Failed to parse size: {}", order.size))?;
 
         if Self::order_submit_verbose_logs() {
@@ -5505,45 +5934,6 @@ impl PolymarketApi {
         let token_id = Self::parse_u256_id(order.token_id.as_str(), "order.token_id")?;
         let token_key = token_id.to_string();
         let requested_size = size;
-        let use_endgame_share_market_builder = Self::should_use_endgame_share_market_builder(
-            submit_lane,
-            &effective_order_type,
-            &side,
-        );
-        if use_endgame_share_market_builder
-            && Self::should_quantize_buy_size_for_order(
-                &side,
-                &effective_order_type,
-                order.post_only.unwrap_or(false),
-            )
-        {
-            let adjusted_size = Self::quantize_buy_size_for_immediate_tif(size, price);
-            if adjusted_size <= Decimal::ZERO {
-                anyhow::bail!(
-                    "Invalid Endgame BUY share size after precision quantization: size={} price={}",
-                    size,
-                    price
-                );
-            }
-            if adjusted_size < size {
-                warn!(
-                    "Quantized Endgame marketable BUY share size for token {} from {} to {} at price {} (tif={}, price_scale={})",
-                    order.token_id,
-                    size,
-                    adjusted_size,
-                    price,
-                    effective_order_type,
-                    price.scale()
-                );
-                size = adjusted_size;
-            }
-            Self::validate_immediate_buy_amounts_precision(size, price).with_context(|| {
-                format!(
-                    "Endgame marketable BUY precision check failed token={} side={} tif={} size={} price={}",
-                    order.token_id, order.side, effective_order_type, size, price
-                )
-            })?;
-        }
         let prewarm_started = Instant::now();
         let prewarm_cache_hit = if metadata_policy.require_cached_order_metadata {
             if !self
@@ -5592,74 +5982,17 @@ impl PolymarketApi {
             false
         };
         let prewarm_ms = prewarm_started.elapsed().as_millis() as i64;
+        // One neg-risk read feeds both the signature domain and the retained fallback order id,
+        // so they cannot disagree. A Protocol V2 position ID signs for Exchange V3 either way.
+        let neg_risk = handle
+            .client
+            .neg_risk(token_id)
+            .await
+            .context("Failed to resolve neg-risk order domain")?
+            .neg_risk;
         let mut build_order_ms = 0_i64;
         let mut sign_ms = 0_i64;
-        let signed_order = if use_endgame_share_market_builder {
-            if matches!(side, Side::Buy) && !metadata_policy.skip_buy_collateral_preflight {
-                let required_usdc = (size * price)
-                    .round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
-                let approval_context = format!(
-                    "{} Endgame BUY order token={} price={} shares={}",
-                    effective_order_type, order.token_id, price, size
-                );
-                if self.is_deposit_wallet_mode() {
-                    self.ensure_buy_collateral_ready(required_usdc, approval_context.as_str())
-                        .await?;
-                } else {
-                    self.ensure_limit_buy_balance_covers_fee(
-                        handle,
-                        token_id,
-                        price,
-                        required_usdc,
-                    )
-                    .await?;
-                }
-            }
-            let share_amount = Amount::shares(size).context(format!(
-                "Failed to build Endgame BUY share amount (shares={}): token={}",
-                size, order.token_id
-            ))?;
-            let order_builder = handle
-                .client
-                .market_order()
-                .token_id(token_id)
-                .amount(share_amount)
-                .side(side)
-                .order_type(effective_order_type.clone());
-
-            let build_started = Instant::now();
-            let signable = match order_builder.build().await {
-                Ok(signable) => signable,
-                Err(first_err) => {
-                    let first_anyhow = anyhow::anyhow!(first_err.to_string());
-                    if Self::is_rate_limit_error(&first_anyhow) {
-                        let retry_after_ms =
-                            self.set_tick_metadata_backoff(token_key.as_str()).await;
-                        let now_ms = chrono::Utc::now().timestamp_millis();
-                        let remaining_ms = retry_after_ms.saturating_sub(now_ms);
-                        anyhow::bail!(
-                            "tick metadata build rate-limited token={} remaining_ms={} err={}",
-                            order.token_id,
-                            remaining_ms.max(0),
-                            first_anyhow
-                        );
-                    }
-                    anyhow::bail!(
-                        "Failed to build Endgame share-unit market FAK/FOK order with cached metadata only: {}",
-                        first_err
-                    );
-                }
-            };
-            build_order_ms += build_started.elapsed().as_millis() as i64;
-            let sign_started = Instant::now();
-            let signed = handle
-                .client
-                .sign(&handle.signer, signable)
-                .await
-                .context("Failed to sign Endgame share-unit market FAK/FOK order")?;
-            sign_ms += sign_started.elapsed().as_millis() as i64;
-            signed
-        } else if matches!(effective_order_type, OrderType::FOK | OrderType::FAK) {
+        let signed_order = if matches!(effective_order_type, OrderType::FOK | OrderType::FAK) {
             // FAK/FOK use market-order builder with explicit price cap.
             // This aligns maker/taker precision with exchange rules for immediate orders.
             let amount = match side {
@@ -5713,8 +6046,12 @@ impl PolymarketApi {
                     if self.is_deposit_wallet_mode()
                         && !metadata_policy.skip_buy_collateral_preflight
                     {
-                        self.ensure_buy_collateral_ready(usdc_notional, approval_context.as_str())
-                            .await?;
+                        self.ensure_buy_collateral_ready(
+                            usdc_notional,
+                            approval_context.as_str(),
+                            token_id,
+                        )
+                        .await?;
                     }
                     Amount::usdc(usdc_notional).context(format!(
                         "Failed to build FAK/FOK BUY amount (usdc={}): token={}",
@@ -5795,7 +6132,7 @@ impl PolymarketApi {
             let sign_started = Instant::now();
             let signed = handle
                 .client
-                .sign(&handle.signer, signable)
+                .sign_with_neg_risk(&handle.signer, signable, neg_risk)
                 .await
                 .context("Failed to sign FAK/FOK order")?;
             sign_ms += sign_started.elapsed().as_millis() as i64;
@@ -5809,8 +6146,12 @@ impl PolymarketApi {
                     effective_order_type, order.token_id, price, size
                 );
                 if self.is_deposit_wallet_mode() {
-                    self.ensure_buy_collateral_ready(required_usdc, approval_context.as_str())
-                        .await?;
+                    self.ensure_buy_collateral_ready(
+                        required_usdc,
+                        approval_context.as_str(),
+                        token_id,
+                    )
+                    .await?;
                 } else {
                     self.ensure_limit_buy_balance_covers_fee(
                         handle,
@@ -5895,14 +6236,14 @@ impl PolymarketApi {
             let sign_started = Instant::now();
             let signed = handle
                 .client
-                .sign(&handle.signer, signable)
+                .sign_with_neg_risk(&handle.signer, signable, neg_risk)
                 .await
                 .context("Failed to sign order")?;
             sign_ms += sign_started.elapsed().as_millis() as i64;
             signed
         };
         let build_sign_ms = build_order_ms.saturating_add(sign_ms);
-        let fallback_order_id = Self::fallback_order_id_from_signed_order(&signed_order);
+        let fallback_order_id = Self::fallback_order_id_from_signed_order(&signed_order, neg_risk);
 
         Ok(PreparedSignedOrder {
             signed_order,
@@ -6389,47 +6730,160 @@ impl PolymarketApi {
         }))
     }
 
+    /// Data API v2 rows are snake_case. Existing consumers read the retired v1 camelCase names,
+    /// so each row also gets those names. The v2 value always wins; a missing v2 field adds
+    /// nothing.
+    fn add_data_api_v1_aliases(row: &mut Value, aliases: &[(&str, &str)]) {
+        let Some(object) = row.as_object_mut() else {
+            return;
+        };
+        for (v2_key, v1_key) in aliases {
+            if let Some(value) = object.get(*v2_key).cloned() {
+                object.insert((*v1_key).to_string(), value);
+            }
+        }
+    }
+
+    /// Next cursor of a Data API v2 page, or None on the last page.
+    fn data_api_v2_next_cursor(payload: &Value, label: &str) -> Result<Option<String>> {
+        let pagination = payload
+            .get("pagination")
+            .with_context(|| format!("Missing {} pagination", label))?;
+        let next = pagination
+            .get("next_cursor")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        match pagination.get("has_more").and_then(Value::as_bool) {
+            Some(false) => Ok(None),
+            Some(true) => next
+                .map(Some)
+                .with_context(|| format!("{} has_more without next_cursor", label)),
+            None => Ok(next),
+        }
+    }
+
+    /// One wallet position scan on Data API v2 (`/v2/positions`, cursor paging). Keeps v1's
+    /// one-token threshold, including archived winners. Default status OPEN also lists
+    /// REDEEMABLE rows (checked live 1 Dec 2026).
     async fn get_wallet_positions_live_once(&self, wallet: &str) -> Result<Vec<Value>> {
-        let url = format!("{}/positions", Self::data_api_base_url());
-        let response = self
-            .send_readonly_get_with_proxy_fallback(|client| {
-                client.get(url.as_str()).query(&[("user", wallet)])
-            })
+        self.get_wallet_positions_v2_at(Self::data_api_base_url().as_str(), wallet, None)
             .await
-            .context("Failed to fetch wallet positions")?;
-        let status = response.status();
-        let body = response
-            .bytes()
-            .await
-            .context("Failed to read wallet positions response body")?;
-        let body_preview = String::from_utf8_lossy(body.as_ref())
-            .chars()
-            .take(320)
-            .collect::<String>();
-        if !status.is_success() {
-            anyhow::bail!(
-                "Failed to fetch wallet positions (status {}): {}",
-                status,
-                body_preview
-            );
+    }
+
+    pub async fn get_wallet_positions_for_condition(
+        &self,
+        wallet_address: Option<&str>,
+        condition_id: &str,
+    ) -> Result<Vec<Value>> {
+        let wallet = self.resolve_data_api_wallet_address(wallet_address)?;
+        self.get_wallet_positions_v2_at(
+            Self::data_api_base_url().as_str(),
+            &wallet,
+            Some(condition_id),
+        )
+        .await
+    }
+
+    async fn get_wallet_positions_v2_at(
+        &self,
+        data_api_base_url: &str,
+        wallet: &str,
+        condition_id: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let url = format!("{}/v2/positions", data_api_base_url.trim_end_matches('/'));
+        let mut rows = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
+        let max_pages = if condition_id.is_some() { 5 } else { 100 };
+        for _ in 0..max_pages {
+            let response = self
+                .send_readonly_get_with_proxy_fallback(|client| {
+                    let mut request = client
+                        .get(url.as_str())
+                        .header(reqwest::header::USER_AGENT, DATA_API_USER_AGENT)
+                        .query(&[
+                            ("user", wallet),
+                            ("filter_type", "TOKENS"),
+                            ("filter_amount", "1"),
+                            ("include_archived", "true"),
+                            ("limit", "1000"),
+                        ]);
+                    if let Some(condition) = condition_id {
+                        request = request.query(&[("condition", condition)]);
+                    }
+                    match cursor.as_deref() {
+                        Some(cursor) => request.query(&[("cursor", cursor)]),
+                        None => request,
+                    }
+                })
+                .await
+                .context("Failed to fetch wallet positions")?;
+            let status = response.status();
+            let body = response
+                .bytes()
+                .await
+                .context("Failed to read wallet positions response body")?;
+            let body_preview = String::from_utf8_lossy(body.as_ref())
+                .chars()
+                .take(320)
+                .collect::<String>();
+            if !status.is_success() {
+                anyhow::bail!(
+                    "Failed to fetch wallet positions (status {}): {}",
+                    status,
+                    body_preview
+                );
+            }
+            let payload: Value = serde_json::from_slice(body.as_ref()).with_context(|| {
+                format!(
+                    "Failed to parse wallet positions body ({} bytes): {}",
+                    body.len(),
+                    body_preview
+                )
+            })?;
+            let page = payload
+                .get("data")
+                .and_then(Value::as_array)
+                .with_context(|| {
+                    format!(
+                        "Unexpected wallet positions response: data must be an array: {}",
+                        body_preview
+                    )
+                })?;
+            // Missing v2 quantities/flags must fail the scan, not erase redeem candidates.
+            for row in page {
+                let has_text = |key: &str| {
+                    row.get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|v| !v.is_empty())
+                };
+                if !has_text("condition_id")
+                    || !has_text("token_id")
+                    || row
+                        .get("current_size")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                        .is_none()
+                    || row.get("redeemable").and_then(Value::as_bool).is_none()
+                {
+                    anyhow::bail!("Malformed v2 wallet position: {}", row);
+                }
+                let mut row = row.clone();
+                Self::add_data_api_v1_aliases(&mut row, DATA_API_V2_POSITION_V1_ALIASES);
+                rows.push(row);
+            }
+            let Some(next) = Self::data_api_v2_next_cursor(&payload, "wallet positions")? else {
+                return Ok(rows);
+            };
+            if !seen_cursors.insert(next.clone()) {
+                anyhow::bail!("Repeated wallet positions cursor");
+            }
+            cursor = Some(next);
         }
-        let payload: Value = serde_json::from_slice(body.as_ref()).with_context(|| {
-            format!(
-                "Failed to parse wallet positions body ({} bytes): {}",
-                body.len(),
-                body_preview
-            )
-        })?;
-        if let Some(rows) = payload.as_array() {
-            return Ok(rows.clone());
-        }
-        if let Some(rows) = payload.get("data").and_then(Value::as_array) {
-            return Ok(rows.clone());
-        }
-        anyhow::bail!(
-            "Unexpected wallet positions response shape: {}",
-            payload.to_string()
-        );
+        anyhow::bail!("Wallet positions exceeded {max_pages} pages");
     }
 
     /// Fetch live wallet positions from Polymarket Data API and return only
@@ -6466,9 +6920,9 @@ impl PolymarketApi {
             if !redeemable {
                 continue;
             }
-            let condition_id = value_string(row, &["conditionId", "condition_id"]);
-            let token_id = value_string(row, &["asset", "token_id"]);
-            let shares = value_f64(row, &["size", "position_size"]).unwrap_or(0.0);
+            let condition_id = value_string(row, &["condition_id", "conditionId"]);
+            let token_id = value_string(row, &["token_id", "asset"]);
+            let shares = value_f64(row, &["current_size", "size"]).unwrap_or(0.0);
             if condition_id.is_empty()
                 || token_id.is_empty()
                 || !shares.is_finite()
@@ -6853,6 +7307,11 @@ impl PolymarketApi {
             );
         }
 
+        let exchange_v3_allowance = balance_allowance
+            .allowances
+            .get(&EXCHANGE_V3)
+            .and_then(|raw| ClobBalanceAllowanceCompatResponse::parse_allowance_str(raw));
+        *self.cached_usdc_exchange_v3_allowance.lock().await = exchange_v3_allowance;
         *self.cached_usdc_balance_allowance.lock().await = Some((
             balance.clone(),
             allowance.clone(),
@@ -6874,12 +7333,11 @@ impl PolymarketApi {
     pub async fn check_balance_only(&self, token_id: &str) -> Result<rust_decimal::Decimal> {
         // Get balance using SDK (only balance, not allowance), using cached authenticated client.
         use polymarket_client_sdk_v2::clob::types::request::BalanceAllowanceRequest;
-        use polymarket_client_sdk_v2::clob::types::AssetType;
         let token_u256 = Self::parse_u256_id(token_id, "token_id")?;
         let build_request = || {
             BalanceAllowanceRequest::builder()
                 .token_id(token_u256)
-                .asset_type(AssetType::Conditional)
+                .asset_type(Self::conditional_asset_type(token_u256))
                 .build()
         };
 
@@ -6931,12 +7389,11 @@ impl PolymarketApi {
     ) -> Result<(rust_decimal::Decimal, rust_decimal::Decimal)> {
         // Get balance and allowance using SDK, using cached authenticated client.
         use polymarket_client_sdk_v2::clob::types::request::BalanceAllowanceRequest;
-        use polymarket_client_sdk_v2::clob::types::AssetType;
         let token_u256 = Self::parse_u256_id(token_id, "token_id")?;
         let build_request = || {
             BalanceAllowanceRequest::builder()
                 .token_id(token_u256)
-                .asset_type(AssetType::Conditional)
+                .asset_type(Self::conditional_asset_type(token_u256))
                 .build()
         };
 
@@ -6980,13 +7437,17 @@ impl PolymarketApi {
         // Get contract config to check which contract address we should be checking allowance for
         let config = contract_config(POLYGON, false)
             .ok_or_else(|| anyhow::anyhow!("Failed to get contract config"))?;
-        let is_neg_risk = handle
-            .client
-            .neg_risk(token_u256)
-            .await
-            .context("Failed to resolve neg-risk status for token allowance check")?
-            .neg_risk;
-        let exchange_address = if is_neg_risk {
+        // Protocol V2 positions trade on Exchange V3 for both neg-risk and standard markets.
+        let is_neg_risk = !is_v2_position_id(token_u256)
+            && handle
+                .client
+                .neg_risk(token_u256)
+                .await
+                .context("Failed to resolve neg-risk status for token allowance check")?
+                .neg_risk;
+        let exchange_address = if is_v2_position_id(token_u256) {
+            EXCHANGE_V3
+        } else if is_neg_risk {
             let neg_risk_config = contract_config(POLYGON, true)
                 .ok_or_else(|| anyhow::anyhow!("Failed to get neg risk contract config"))?;
             neg_risk_config
@@ -7111,9 +7572,10 @@ impl PolymarketApi {
     ///
     /// Call this right before place_market_order(..., "SELL", ...) for the token you're selling.
     pub async fn update_balance_allowance_for_sell(&self, token_id: &str) -> Result<()> {
+        let token_u256 = Self::parse_u256_id(token_id, "token_id")?;
         self.update_balance_allowance_cache(
-            Some(Self::parse_u256_id(token_id, "token_id")?),
-            AssetType::Conditional,
+            Some(token_u256),
+            Self::conditional_asset_type(token_u256),
             token_id,
         )
         .await
@@ -7152,25 +7614,12 @@ impl PolymarketApi {
             .context("Failed to parse Polymarket auto-redeem operator address")
     }
 
-    fn auto_redeem_status_value(
+    async fn auto_redeem_contract_approved(
+        &self,
         account: AlloyAddress,
-        ctf_contract: AlloyAddress,
+        contract: AlloyAddress,
         operator: AlloyAddress,
-        enabled: bool,
-    ) -> AutoRedeemApprovalStatus {
-        AutoRedeemApprovalStatus {
-            account: format!("{:#x}", account),
-            ctf_contract: format!("{:#x}", ctf_contract),
-            operator: format!("{:#x}", operator),
-            enabled,
-        }
-    }
-
-    pub async fn check_auto_redeem_approval(&self) -> Result<AutoRedeemApprovalStatus> {
-        let account = self.resolve_trading_account_address()?;
-        let ctf_contract = Self::current_ctf_contract_address()?;
-        let operator = Self::auto_redeem_operator_address()?;
-
+    ) -> Result<bool> {
         let mut last_error: Option<anyhow::Error> = None;
         for rpc_url in Self::polygon_rpc_http_urls() {
             let provider = match ProviderBuilder::new().connect(rpc_url.as_str()).await {
@@ -7184,21 +7633,23 @@ impl PolymarketApi {
                 }
             };
 
-            let ctf = IERC1155::new(ctf_contract, provider);
-            match ctf.isApprovedForAll(account, operator).call().await {
-                Ok(enabled) => {
-                    return Ok(Self::auto_redeem_status_value(
-                        account,
-                        ctf_contract,
-                        operator,
-                        enabled,
-                    ));
-                }
-                Err(e) => {
+            let token = IERC1155::new(contract, provider);
+            match tokio::time::timeout(
+                WALLET_APPROVAL_RPC_CALL_TIMEOUT,
+                token.isApprovedForAll(account, operator).call(),
+            )
+            .await
+            {
+                Ok(Ok(approved)) => return Ok(approved),
+                Ok(Err(e)) => {
                     last_error = Some(anyhow::Error::new(e).context(format!(
-                        "Failed to check auto-redeem approval via {}",
-                        rpc_url
+                        "Failed to check auto-redeem approval on {contract:#x} via {rpc_url}"
                     )));
+                }
+                Err(_) => {
+                    last_error = Some(anyhow::anyhow!(
+                        "Auto-redeem approval read on {contract:#x} timed out via {rpc_url}"
+                    ));
                 }
             }
         }
@@ -7208,14 +7659,37 @@ impl PolymarketApi {
         }))
     }
 
+    pub async fn auto_redeemer_position_manager_approved(&self) -> Result<bool> {
+        self.auto_redeem_contract_approved(
+            self.resolve_trading_account_address()?,
+            Self::parse_hex_address(POLYMARKET_POSITION_MANAGER_ADDRESS)?,
+            Self::auto_redeem_operator_address()?,
+        )
+        .await
+    }
+
+    pub async fn check_auto_redeem_approval(&self) -> Result<AutoRedeemApprovalStatus> {
+        let account = self.resolve_trading_account_address()?;
+        let ctf_contract = Self::current_ctf_contract_address()?;
+        let operator = Self::auto_redeem_operator_address()?;
+        let ctf_approved = self
+            .auto_redeem_contract_approved(account, ctf_contract, operator)
+            .await?;
+        let position_manager_approved = self.auto_redeemer_position_manager_approved().await?;
+        Ok(AutoRedeemApprovalStatus {
+            account: format!("{:#x}", account),
+            ctf_contract: format!("{:#x}", ctf_contract),
+            operator: format!("{:#x}", operator),
+            ctf_approved,
+            position_manager_approved,
+            enabled: ctf_approved && position_manager_approved,
+        })
+    }
+
     pub async fn ensure_auto_redeem_approval(
         &self,
         enabled: bool,
     ) -> Result<AutoRedeemApprovalStatus> {
-        let current = self.check_auto_redeem_approval().await?;
-        if current.enabled == enabled {
-            return Ok(current);
-        }
         self.set_auto_redeem_approval(enabled).await
     }
 
@@ -7223,26 +7697,33 @@ impl PolymarketApi {
         &self,
         enabled: bool,
     ) -> Result<AutoRedeemApprovalStatus> {
-        if self.signature_type == Some(3) {
-            anyhow::bail!(
-                "Auto-redeem approval is not supported for POLY_SIGNATURE_TYPE=3 yet. Deposit wallets require signed WALLET batches."
-            );
+        let current = self.check_auto_redeem_approval().await?;
+        let mut targets = Vec::new();
+        if current.ctf_approved != enabled {
+            targets.push(Self::current_ctf_contract_address()?);
         }
-        let ctf_contract = Self::current_ctf_contract_address()?;
+        if current.position_manager_approved != enabled {
+            targets.push(Self::parse_hex_address(
+                POLYMARKET_POSITION_MANAGER_ADDRESS,
+            )?);
+        }
+        if targets.is_empty() {
+            return Ok(current);
+        }
         let operator = Self::auto_redeem_operator_address()?;
 
-        if self.proxy_wallet_address.is_some() {
+        if self.sends_wallet_actions_via_relayer() {
             let call_data = Self::encode_set_approval_for_all_call_data(operator, enabled);
             let metadata = format!(
                 "{} Polymarket auto-redeem approval for operator {:#x}",
                 if enabled { "Enable" } else { "Disable" },
                 operator
             );
-            let relayer_request = self
-                .build_relayer_request_for_calls(vec![(ctf_contract, call_data)], metadata.as_str())
-                .await?;
-            let _ = self
-                .submit_relayer_redeem_request(relayer_request, "Auto-redeem approval", true)
+            let calls = targets
+                .into_iter()
+                .map(|target| (target, call_data.clone()))
+                .collect();
+            self.submit_relayer_redeem_request(calls, metadata.as_str(), "Auto-redeem approval")
                 .await?;
             return self.check_auto_redeem_approval().await;
         }
@@ -7280,55 +7761,102 @@ impl PolymarketApi {
             })
         })?;
 
-        let ctf = IERC1155::new(ctf_contract, provider);
-        let tx = ctf
-            .setApprovalForAll(operator, enabled)
-            .send()
-            .await
-            .context("Auto-redeem setApprovalForAll send failed")?
-            .watch()
-            .await
-            .context("Auto-redeem setApprovalForAll confirm failed")?;
-        eprintln!("   Auto-redeem approval tx confirmed: {:#x}", tx);
+        for target in targets {
+            let token = IERC1155::new(target, provider.clone());
+            let tx = token
+                .setApprovalForAll(operator, enabled)
+                .send()
+                .await
+                .context("Auto-redeem setApprovalForAll send failed")?
+                .watch()
+                .await
+                .context("Auto-redeem setApprovalForAll confirm failed")?;
+            eprintln!("   Auto-redeem approval tx confirmed: {:#x}", tx);
+        }
 
         self.check_auto_redeem_approval().await
     }
 
     pub async fn get_user_activity(&self, user: &str, limit: usize) -> Result<Vec<Value>> {
+        self.get_user_activity_v2_at(Self::data_api_base_url().as_str(), user, limit)
+            .await
+    }
+
+    async fn get_user_activity_v2_at(
+        &self,
+        data_api_base_url: &str,
+        user: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>> {
         let normalized_user = user.trim();
         if normalized_user.is_empty() {
             anyhow::bail!("activity user is empty");
         }
         let limit_clamped = limit.clamp(1, 1_000);
         let limit_str = limit_clamped.to_string();
-        let response = self
-            .client
-            .get("https://data-api.polymarket.com/activity")
-            .query(&[("user", normalized_user), ("limit", limit_str.as_str())])
-            .send()
-            .await
-            .context("Failed to fetch user activity")?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .context("Failed to read user activity body")?;
-        if !status.is_success() {
-            anyhow::bail!(
-                "Failed to fetch user activity (status {}): {}",
-                status,
-                body
-            );
+        // Data API v2 `/v2/activity`: newest first, cursor paging, read until `limit` rows.
+        let url = format!("{}/v2/activity", data_api_base_url.trim_end_matches('/'));
+        let mut rows = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
+        for _ in 0..100 {
+            let mut params = vec![("user", normalized_user)];
+            match cursor.as_deref() {
+                Some(cursor) => params.push(("cursor", cursor)),
+                None => params.push(("limit", limit_str.as_str())),
+            }
+            let response = self
+                .client
+                .get(url.as_str())
+                .header(reqwest::header::USER_AGENT, DATA_API_USER_AGENT)
+                .query(&params)
+                .send()
+                .await
+                .context("Failed to fetch user activity")?;
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .context("Failed to read user activity body")?;
+            if !status.is_success() {
+                anyhow::bail!(
+                    "Failed to fetch user activity (status {}): {}",
+                    status,
+                    body.chars().take(320).collect::<String>()
+                );
+            }
+            let parsed: Value = serde_json::from_str(&body).with_context(|| {
+                format!(
+                    "Failed to parse user activity response: {}",
+                    body.chars().take(320).collect::<String>()
+                )
+            })?;
+            let page = parsed
+                .get("data")
+                .and_then(Value::as_array)
+                .context("Unexpected user activity response: data must be an array")?;
+            if page.iter().any(|row| !row.is_object()) {
+                anyhow::bail!("Malformed v2 user activity row");
+            }
+            let next = Self::data_api_v2_next_cursor(&parsed, "user activity")?;
+            // Identical rows can be separate fills; keep them within the requested cap.
+            for row in page.iter().take(limit_clamped - rows.len()) {
+                let mut row = row.clone();
+                Self::add_data_api_v1_aliases(&mut row, DATA_API_V2_ACTIVITY_V1_ALIASES);
+                rows.push(row);
+            }
+            let Some(next) = next else {
+                return Ok(rows);
+            };
+            if rows.len() >= limit_clamped {
+                return Ok(rows);
+            }
+            if !seen_cursors.insert(next.clone()) {
+                anyhow::bail!("Repeated user activity cursor");
+            }
+            cursor = Some(next);
         }
-        let parsed: Value = serde_json::from_str(&body)
-            .with_context(|| format!("Failed to parse user activity response: {}", body))?;
-        match parsed {
-            Value::Array(rows) => Ok(rows),
-            other => anyhow::bail!(
-                "Unexpected user activity response shape: {}",
-                other.to_string()
-            ),
-        }
+        anyhow::bail!("User activity exceeded 100 pages");
     }
 
     /// Get the CTF contract address for Polygon using SDK's contract_config
@@ -7475,6 +8003,688 @@ impl PolymarketApi {
         Ok(results)
     }
 
+    /// Approvals a trading wallet needs for CTF and Protocol V2 markets, per
+    /// docs.polymarket.com/trading/wallets-auth.md: pUSD allowances for the V2 (Exchange V3),
+    /// standard and neg-risk exchanges and the neg-risk adapters; outcome-token approvals on the
+    /// Conditional Tokens contract and on the PositionManager (Exchange V3 and AutoRedeemer).
+    /// Conditional Tokens also approves AutoRedeemer and CtfCollateralAdapter. The neg-risk rows
+    /// need both 0xd91E... (docs approvals list) and 0xadA2... (neg-risk merge/redeem target);
+    /// wallets set up on polymarket.com hold both. The set is the same for every wallet type.
+    pub fn wallet_setup_approval_requirements() -> Result<Vec<WalletApprovalRequirement>> {
+        let config = contract_config(POLYGON, false)
+            .ok_or_else(|| anyhow::anyhow!("Failed to get contract config from SDK"))?;
+        let neg_risk_config = contract_config(POLYGON, true)
+            .ok_or_else(|| anyhow::anyhow!("Failed to get neg risk contract config from SDK"))?;
+        let exchange = config
+            .exchange_v2
+            .ok_or_else(|| anyhow::anyhow!("SDK contract config has no CTF Exchange V2"))?;
+        let neg_risk_exchange = neg_risk_config.exchange_v2.ok_or_else(|| {
+            anyhow::anyhow!("SDK contract config has no Neg Risk CTF Exchange V2")
+        })?;
+        let mut adapters = Vec::new();
+        if let Some(adapter) = neg_risk_config.neg_risk_adapter {
+            adapters.push(("Neg Risk Adapter", adapter));
+        }
+        adapters.push((
+            "NegRiskCtfCollateralAdapter",
+            Self::parse_hex_address(POLYMARKET_NEG_RISK_CTF_COLLATERAL_ADAPTER_ADDRESS)?,
+        ));
+        let pusd = config.collateral;
+        let conditional_tokens = config.conditional_tokens;
+        let position_manager = Self::parse_hex_address(POLYMARKET_POSITION_MANAGER_ADDRESS)?;
+        let auto_redeemer = (
+            "Polymarket AutoRedeemer",
+            Self::auto_redeem_operator_address()?,
+        );
+        let v3 = ("Polymarket V2 Exchange", EXCHANGE_V3);
+        let exchange = ("CTF Exchange", exchange);
+        let neg_risk_exchange = ("Neg Risk CTF Exchange", neg_risk_exchange);
+        let requirement =
+            |name: &'static str,
+             token_name: &'static str,
+             token: AlloyAddress,
+             operator_approval: bool,
+             spenders: Vec<(&'static str, AlloyAddress)>| WalletApprovalRequirement {
+                name,
+                token_name,
+                token,
+                operator_approval,
+                spenders,
+            };
+        Ok(vec![
+            requirement(
+                "pUSD allowance: Polymarket V2 Exchange",
+                "pUSD",
+                pusd,
+                false,
+                vec![v3],
+            ),
+            requirement(
+                "pUSD allowance: CTF Exchange",
+                "pUSD",
+                pusd,
+                false,
+                vec![exchange],
+            ),
+            requirement(
+                "pUSD allowance: Neg Risk CTF Exchange",
+                "pUSD",
+                pusd,
+                false,
+                vec![neg_risk_exchange],
+            ),
+            requirement(
+                "pUSD allowance: Neg Risk Adapter",
+                "pUSD",
+                pusd,
+                false,
+                adapters.clone(),
+            ),
+            requirement(
+                "PositionManager approval: Polymarket V2 Exchange",
+                "PositionManager",
+                position_manager,
+                true,
+                vec![v3],
+            ),
+            requirement(
+                "Conditional Tokens approval: CTF Exchange",
+                "Conditional Tokens",
+                conditional_tokens,
+                true,
+                vec![exchange],
+            ),
+            requirement(
+                "Conditional Tokens approval: Neg Risk CTF Exchange",
+                "Conditional Tokens",
+                conditional_tokens,
+                true,
+                vec![neg_risk_exchange],
+            ),
+            requirement(
+                "Conditional Tokens approval: Neg Risk Adapter",
+                "Conditional Tokens",
+                conditional_tokens,
+                true,
+                adapters,
+            ),
+            requirement(
+                "PositionManager approval: AutoRedeemer",
+                "PositionManager",
+                position_manager,
+                true,
+                vec![auto_redeemer],
+            ),
+            requirement(
+                "Conditional Tokens approval: AutoRedeemer",
+                "Conditional Tokens",
+                conditional_tokens,
+                true,
+                vec![auto_redeemer],
+            ),
+            requirement(
+                "Conditional Tokens approval: CtfCollateralAdapter",
+                "Conditional Tokens",
+                conditional_tokens,
+                true,
+                vec![(
+                    "CtfCollateralAdapter",
+                    Self::parse_hex_address(POLYMARKET_CTF_COLLATERAL_ADAPTER_ADDRESS)?,
+                )],
+            ),
+        ])
+    }
+
+    /// Folds per-spender approval reads into a status: a requirement is missing when any of its
+    /// spenders lacks the approval, and each such spender becomes one call to send.
+    fn wallet_approval_status_from_reads(
+        account: String,
+        requirements: &[WalletApprovalRequirement],
+        approved: &[Vec<bool>],
+    ) -> WalletApprovalStatus {
+        let mut missing = Vec::new();
+        let mut missing_calls = Vec::new();
+        for (requirement, reads) in requirements.iter().zip(approved) {
+            let mut requirement_missing = false;
+            for ((spender_name, spender), approved) in requirement.spenders.iter().zip(reads) {
+                if !approved {
+                    requirement_missing = true;
+                    missing_calls.push(WalletApprovalCall {
+                        requirement: requirement.name,
+                        token_name: requirement.token_name,
+                        token: requirement.token,
+                        spender_name,
+                        spender: *spender,
+                        operator_approval: requirement.operator_approval,
+                    });
+                }
+            }
+            if requirement_missing {
+                missing.push(requirement.name.to_string());
+            }
+        }
+        WalletApprovalStatus {
+            account,
+            missing,
+            missing_calls,
+        }
+    }
+
+    /// Read-only check (eth_call over the public Polygon RPC pool) of every approval in
+    /// `wallet_setup_approval_requirements` for the trading wallet. Sends no transaction.
+    pub async fn check_wallet_setup_approvals(&self) -> Result<WalletApprovalStatus> {
+        let account = self.resolve_trading_account_address()?;
+        let requirements = Self::wallet_setup_approval_requirements()?;
+        let mut last_error: Option<anyhow::Error> = None;
+        'rpc: for rpc_url in Self::polygon_rpc_http_urls() {
+            let provider = match ProviderBuilder::new().connect(rpc_url.as_str()).await {
+                Ok(provider) => provider,
+                Err(e) => {
+                    last_error = Some(
+                        anyhow::Error::new(e)
+                            .context(format!("Failed to connect to Polygon RPC {}", rpc_url)),
+                    );
+                    continue;
+                }
+            };
+            let mut approved_reads: Vec<Vec<bool>> = Vec::with_capacity(requirements.len());
+            for requirement in &requirements {
+                let mut reads = Vec::with_capacity(requirement.spenders.len());
+                for (_, spender) in &requirement.spenders {
+                    let read: Result<bool> = if requirement.operator_approval {
+                        let token = IERC1155::new(requirement.token, provider.clone());
+                        match tokio::time::timeout(
+                            WALLET_APPROVAL_RPC_CALL_TIMEOUT,
+                            token.isApprovedForAll(account, *spender).call(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(approved)) => Ok(approved),
+                            Ok(Err(e)) => Err(anyhow::Error::new(e)),
+                            Err(_) => Err(anyhow::anyhow!("RPC call timed out")),
+                        }
+                    } else {
+                        let token = IERC20::new(requirement.token, provider.clone());
+                        match tokio::time::timeout(
+                            WALLET_APPROVAL_RPC_CALL_TIMEOUT,
+                            token.allowance(account, *spender).call(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(allowance)) => Ok(allowance >= (U256::MAX >> 1)),
+                            Ok(Err(e)) => Err(anyhow::Error::new(e)),
+                            Err(_) => Err(anyhow::anyhow!("RPC call timed out")),
+                        }
+                    };
+                    match read {
+                        Ok(approved) => reads.push(approved),
+                        Err(e) => {
+                            last_error = Some(e.context(format!(
+                                "Failed to read {} via {}",
+                                requirement.name, rpc_url
+                            )));
+                            continue 'rpc;
+                        }
+                    }
+                }
+                approved_reads.push(reads);
+            }
+            return Ok(Self::wallet_approval_status_from_reads(
+                account.to_checksum(None),
+                &requirements,
+                &approved_reads,
+            ));
+        }
+        Err(last_error.unwrap_or_else(|| {
+            anyhow::anyhow!("Failed to check wallet approvals: no usable Polygon RPC endpoint")
+        }))
+    }
+
+    /// Wallet type of the configured signature type, as the runtime resolves it:
+    /// "eoa" | "proxy" | "safe" | "deposit" ("unknown" for an invalid POLY_SIGNATURE_TYPE).
+    /// An unset type keeps the 2.6.3 default: Proxy when POLY_PROXY_WALLET_ADDRESS is set, else EOA.
+    pub fn wallet_type_label(&self) -> &'static str {
+        match self.signature_type {
+            Some(0) => "eoa",
+            Some(1) => "proxy",
+            Some(2) => "safe",
+            Some(3) => "deposit",
+            Some(_) => "unknown",
+            None if self.proxy_wallet_address.is_some() => "proxy",
+            None => "eoa",
+        }
+    }
+
+    /// Proxy, Safe and Deposit wallets send on-chain wallet actions through the relayer; an EOA
+    /// sends them directly. Keyed on the wallet type, not on POLY_PROXY_WALLET_ADDRESS.
+    fn sends_wallet_actions_via_relayer(&self) -> bool {
+        WalletApprovalRoute::for_wallet_type(self.wallet_type_label())
+            .is_some_and(WalletApprovalRoute::needs_relayer_key)
+    }
+
+    /// The signer (owner key) address and the trading wallet (funder) address, both EIP-55.
+    /// Fails on a missing or invalid key and on an invalid wallet configuration.
+    pub fn trading_wallet_addresses(&self) -> Result<(String, String)> {
+        let signer = self.signer_address()?;
+        let funder = self.resolve_trading_account_address()?;
+        Ok((signer, funder.to_checksum(None)))
+    }
+
+    /// The signer (owner key) address, EIP-55. The error never echoes the key.
+    pub fn signer_address(&self) -> Result<String> {
+        let private_key = self.private_key.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("POLY_PRIVATE_KEY is not set (the wallet's signer/owner key)")
+        })?;
+        let signer = LocalSigner::from_str(private_key)
+            .map_err(|_| anyhow::anyhow!("POLY_PRIVATE_KEY is not a valid private key"))?
+            .address();
+        Ok(signer.to_checksum(None))
+    }
+
+    /// "present" when RELAYER_API_KEY and RELAYER_API_KEY_ADDRESS are both set, "missing" when
+    /// neither is; half a pair or an unparsable address is an error.
+    pub fn relayer_key_status(&self) -> Result<&'static str> {
+        Ok(if self.relayer_api_key_primary_credentials()?.is_some() {
+            "present"
+        } else {
+            "missing"
+        })
+    }
+
+    /// RELAYER_API_KEY_ADDRESS (EIP-55) when the relayer key pair is set; it must be the signer.
+    pub fn relayer_api_key_address(&self) -> Result<Option<String>> {
+        self.relayer_api_key_primary_credentials()?
+            .map(|(_, address)| Ok(Self::parse_hex_address(address.as_str())?.to_checksum(None)))
+            .transpose()
+    }
+
+    /// EVPOLY_AUTO_APPROVE (default true): send missing trading approvals at startup.
+    /// false keeps the check-only warning.
+    pub fn auto_approve_enabled() -> bool {
+        Self::env_bool("EVPOLY_AUTO_APPROVE", true)
+    }
+
+    /// Decides what the startup wallet setup does with an approval check. Pure: no network.
+    pub fn plan_wallet_setup(
+        status: &WalletApprovalStatus,
+        wallet_type: &str,
+        relayer_key_present: bool,
+        auto_approve: bool,
+    ) -> WalletSetupPlan {
+        if status.complete() {
+            return WalletSetupPlan::Complete;
+        }
+        if !auto_approve {
+            return WalletSetupPlan::CheckOnly;
+        }
+        let Some(route) = WalletApprovalRoute::for_wallet_type(wallet_type) else {
+            return WalletSetupPlan::Unsupported;
+        };
+        if route.needs_relayer_key() && !relayer_key_present {
+            return WalletSetupPlan::MissingRelayerKey;
+        }
+        WalletSetupPlan::Send {
+            route,
+            calls: status.missing_calls.clone(),
+        }
+    }
+
+    /// POL still needed when `balance_wei` cannot pay `gas_units` at `max_fee_per_gas_wei`.
+    fn eoa_approval_gas_shortfall(
+        balance_wei: U256,
+        gas_units: u64,
+        max_fee_per_gas_wei: u128,
+    ) -> Option<U256> {
+        let needed = U256::from(gas_units).saturating_mul(U256::from(max_fee_per_gas_wei));
+        (balance_wei < needed).then_some(needed)
+    }
+
+    fn format_pol_wei(wei: U256) -> String {
+        let pol = Decimal::from_str(wei.to_string().as_str()).unwrap_or(Decimal::MAX)
+            / Decimal::from(1_000_000_000_000_000_000u64);
+        pol.round_dp(6).to_string()
+    }
+
+    /// Startup wallet setup, run once after authentication. Reads every trading approval; when
+    /// some are missing and EVPOLY_AUTO_APPROVE is on (default), sends exactly the missing ones
+    /// (Deposit Wallet: one relayer WALLET batch; Proxy/Safe: one relayer request; EOA: direct
+    /// transactions after a POL gas check), then reads them again. Never fails the bot: a missing
+    /// relayer key, no gas or a failed send logs one warning and a `wallet_setup_incomplete` event.
+    pub async fn ensure_wallet_setup_at_startup(&self) {
+        let auto_approve = Self::auto_approve_enabled();
+        let wallet_type = self.wallet_type_label();
+        let relayer_key = match self.relayer_key_status() {
+            Ok(status) => status,
+            Err(e) => {
+                warn!("Relayer key configuration is invalid: {:#}", e);
+                "missing"
+            }
+        };
+        let relayer_key_needed = wallet_type != "eoa";
+        let relayer_key_missing = relayer_key_needed && relayer_key != "present";
+        let status = match self.check_wallet_setup_approvals().await {
+            Ok(status) => status,
+            Err(e) => {
+                warn!(
+                    "Could not read wallet approvals: {:#}. Orders may be rejected until the approvals are in place.",
+                    e
+                );
+                return;
+            }
+        };
+        let report = |status: &WalletApprovalStatus, reason: &str, hint: &str| {
+            warn!(
+                "Wallet setup incomplete for {} wallet {}: missing approvals [{}]{}. {}",
+                wallet_type,
+                status.account,
+                status.missing.join(", "),
+                if relayer_key_missing {
+                    "; RELAYER_API_KEY/RELAYER_API_KEY_ADDRESS missing (needed for gasless approvals, redeem, merge and wrap)"
+                } else {
+                    ""
+                },
+                hint
+            );
+            log_event(
+                "wallet_setup_incomplete",
+                serde_json::json!({
+                    "wallet_type": wallet_type,
+                    "funder": status.account,
+                    "missing_approvals": status.missing,
+                    "relayer_key": relayer_key,
+                    "relayer_key_needed": relayer_key_needed,
+                    "auto_approve": auto_approve,
+                    "reason": reason,
+                    "hint": hint,
+                }),
+            );
+        };
+        let (route, calls) = match Self::plan_wallet_setup(
+            &status,
+            wallet_type,
+            relayer_key == "present",
+            auto_approve,
+        ) {
+            WalletSetupPlan::Complete => {
+                if relayer_key_missing {
+                    report(
+                        &status,
+                        "relayer_key_missing",
+                        "Set RELAYER_API_KEY and RELAYER_API_KEY_ADDRESS (polymarket.com > Settings > API Keys) for gasless redeem, merge and wrap.",
+                    );
+                } else {
+                    info!(
+                        "Wallet setup check: {} wallet {} has all trading approvals",
+                        wallet_type, status.account
+                    );
+                }
+                return;
+            }
+            WalletSetupPlan::CheckOnly => {
+                report(
+                    &status,
+                    "auto_approve_off",
+                    "EVPOLY_AUTO_APPROVE=false: approvals are not sent; set it to true or finish the approval prompts on polymarket.com.",
+                );
+                return;
+            }
+            WalletSetupPlan::MissingRelayerKey => {
+                report(
+                    &status,
+                    "relayer_key_missing",
+                    "The bot sends missing approvals through the Polymarket relayer: set RELAYER_API_KEY and RELAYER_API_KEY_ADDRESS (polymarket.com > Settings > API Keys) and restart.",
+                );
+                return;
+            }
+            WalletSetupPlan::Unsupported => {
+                report(
+                    &status,
+                    "unsupported_wallet_type",
+                    "POLY_SIGNATURE_TYPE must be 0, 1, 2 or 3.",
+                );
+                return;
+            }
+            WalletSetupPlan::Send { route, calls } => (route, calls),
+        };
+        info!(
+            "Wallet setup: sending {} missing approval(s) for {} wallet {} via {}",
+            calls.len(),
+            wallet_type,
+            status.account,
+            route.as_str()
+        );
+        match self
+            .send_wallet_approval_calls(route, calls.as_slice(), wallet_type)
+            .await
+        {
+            Ok(WalletApprovalSendOutcome::Sent) => {}
+            Ok(WalletApprovalSendOutcome::InsufficientGas {
+                balance_wei,
+                needed_wei,
+            }) => {
+                report(
+                    &status,
+                    "insufficient_pol_for_gas",
+                    format!(
+                        "The EOA holds {} POL but the approval transactions need about {} POL for gas; send a little POL to {} and restart.",
+                        Self::format_pol_wei(balance_wei),
+                        Self::format_pol_wei(needed_wei),
+                        status.account
+                    )
+                    .as_str(),
+                );
+                return;
+            }
+            Err(e) => {
+                report(
+                    &status,
+                    "approval_send_failed",
+                    format!("Sending approvals failed: {:#}", e).as_str(),
+                );
+                return;
+            }
+        }
+        if let Err(e) = self.update_balance_allowance_for_collateral(true).await {
+            warn!(
+                "CLOB collateral allowance refresh after approvals failed: {:#}",
+                e
+            );
+        }
+        match self.check_wallet_setup_approvals().await {
+            Ok(after) if after.complete() => info!(
+                "Wallet setup: {} wallet {} now has all trading approvals",
+                wallet_type, after.account
+            ),
+            Ok(after) => report(
+                &after,
+                "approvals_still_missing_after_send",
+                "Approvals were sent but are not all visible yet; the next start checks again.",
+            ),
+            Err(e) => warn!("Could not re-read wallet approvals after sending: {:#}", e),
+        }
+    }
+
+    /// Sends `calls` for the trading wallet over `route` and logs one `wallet_approval_sent`
+    /// event per approval. Callers pass only missing approvals.
+    async fn send_wallet_approval_calls(
+        &self,
+        route: WalletApprovalRoute,
+        calls: &[WalletApprovalCall],
+        wallet_type: &str,
+    ) -> Result<WalletApprovalSendOutcome> {
+        if calls.is_empty() {
+            return Ok(WalletApprovalSendOutcome::Sent);
+        }
+        let log_sent = |call: &WalletApprovalCall,
+                        relayer_transaction_id: Option<&str>,
+                        transaction_hash: Option<&str>,
+                        confirmed: bool| {
+            info!(
+                "Wallet approval sent: {} ({}) relayer_id={} tx={} confirmed={}",
+                call.contract_label(),
+                call.requirement,
+                relayer_transaction_id.unwrap_or("-"),
+                transaction_hash.unwrap_or("-"),
+                confirmed
+            );
+            log_event(
+                "wallet_approval_sent",
+                serde_json::json!({
+                    "wallet_type": wallet_type,
+                    "route": route.as_str(),
+                    "approval": call.requirement,
+                    "contract": call.contract_label(),
+                    "token": call.token.to_checksum(None),
+                    "spender": call.spender.to_checksum(None),
+                    "call": if call.operator_approval { "setApprovalForAll" } else { "approve" },
+                    "relayer_transaction_id": relayer_transaction_id,
+                    "transaction_hash": transaction_hash,
+                    "confirmed": confirmed,
+                }),
+            );
+        };
+        if route != WalletApprovalRoute::DirectEoa {
+            let batch: Vec<(AlloyAddress, String)> = calls
+                .iter()
+                .map(|call| (call.token, call.call_data()))
+                .collect();
+            let metadata = format!("Set {} missing trading approval(s)", calls.len());
+            let (relayer_transaction_id, response) = self
+                .submit_relayer_request_tracked(batch, metadata.as_str(), "Relayer approvals batch")
+                .await?;
+            let transaction_hash = response
+                .success
+                .then_some(response.transaction_hash.as_deref())
+                .flatten();
+            for call in calls {
+                log_sent(
+                    call,
+                    Some(relayer_transaction_id.as_str()),
+                    transaction_hash,
+                    response.success,
+                );
+            }
+            return Ok(WalletApprovalSendOutcome::Sent);
+        }
+
+        use alloy::providers::Provider as _;
+        let private_key = self
+            .private_key
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Private key required for direct approval txs"))?;
+        let signer = LocalSigner::from_str(private_key)
+            .map_err(|_| anyhow::anyhow!("POLY_PRIVATE_KEY is not a valid private key"))?
+            .with_chain_id(Some(POLYGON));
+        let from = signer.address();
+        // Select an RPC only after it has priced every call and read the EOA balance.
+        let mut preflight = Err(anyhow::anyhow!(
+            "No usable Polygon RPC endpoint for approval gas check"
+        ));
+        for rpc_url in Self::polygon_rpc_http_urls() {
+            preflight = async {
+                let provider = tokio::time::timeout(
+                    WALLET_APPROVAL_RPC_CALL_TIMEOUT,
+                    ProviderBuilder::new()
+                        .wallet(signer.clone())
+                        .connect(rpc_url.as_str()),
+                )
+                .await
+                .context("Polygon RPC connection timed out")??;
+                let mut gas_units = 0u64;
+                for call in calls {
+                    let estimate = tokio::time::timeout(WALLET_APPROVAL_RPC_CALL_TIMEOUT, async {
+                        if call.operator_approval {
+                            IERC1155::new(call.token, provider.clone())
+                                .setApprovalForAll(call.spender, true)
+                                .from(from)
+                                .estimate_gas()
+                                .await
+                        } else {
+                            IERC20::new(call.token, provider.clone())
+                                .approve(call.spender, U256::MAX)
+                                .from(from)
+                                .estimate_gas()
+                                .await
+                        }
+                    })
+                    .await
+                    .context("Approval gas estimate timed out")?
+                    .with_context(|| {
+                        format!("gas estimate failed for {}", call.contract_label())
+                    })?;
+                    gas_units = gas_units.saturating_add(estimate);
+                }
+                let fees = tokio::time::timeout(
+                    WALLET_APPROVAL_RPC_CALL_TIMEOUT,
+                    provider.estimate_eip1559_fees(),
+                )
+                .await
+                .context("Polygon gas fee estimate timed out")?
+                .context("Failed to read Polygon gas fees")?;
+                let balance_wei = tokio::time::timeout(
+                    WALLET_APPROVAL_RPC_CALL_TIMEOUT,
+                    provider.get_balance(from),
+                )
+                .await
+                .context("EOA balance read timed out")?
+                .context("Failed to read the EOA POL balance")?;
+                Ok((provider, gas_units, fees.max_fee_per_gas, balance_wei))
+            }
+            .await;
+            if preflight.is_ok() {
+                break;
+            }
+        }
+        let (provider, gas_units, max_fee_per_gas, balance_wei) = preflight?;
+        if let Some(needed_wei) =
+            Self::eoa_approval_gas_shortfall(balance_wei, gas_units, max_fee_per_gas)
+        {
+            return Ok(WalletApprovalSendOutcome::InsufficientGas {
+                balance_wei,
+                needed_wei,
+            });
+        }
+
+        for call in calls {
+            let pending = if call.operator_approval {
+                IERC1155::new(call.token, provider.clone())
+                    .setApprovalForAll(call.spender, true)
+                    .send()
+                    .await
+            } else {
+                IERC20::new(call.token, provider.clone())
+                    .approve(call.spender, U256::MAX)
+                    .send()
+                    .await
+            }
+            .with_context(|| format!("approval send failed for {}", call.contract_label()))?;
+            let transaction_hash = format!("{:#x}", pending.tx_hash());
+            let receipt =
+                tokio::time::timeout(WALLET_APPROVAL_EOA_RECEIPT_TIMEOUT, pending.get_receipt())
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "approval tx {} for {} not mined within {}s",
+                            transaction_hash,
+                            call.contract_label(),
+                            WALLET_APPROVAL_EOA_RECEIPT_TIMEOUT.as_secs()
+                        )
+                    })?
+                    .with_context(|| {
+                        format!("approval receipt failed for {}", call.contract_label())
+                    })?;
+            if !receipt.status() {
+                anyhow::bail!(
+                    "approval tx {} for {} reverted",
+                    transaction_hash,
+                    call.contract_label()
+                );
+            }
+            log_sent(call, None, Some(transaction_hash.as_str()), true);
+        }
+        Ok(WalletApprovalSendOutcome::Sent)
+    }
+
     fn trading_approval_targets(
         ctf_contract_address: Address,
         exchange_address: Address,
@@ -7499,143 +8709,55 @@ impl PolymarketApi {
         (collateral_targets, operator_targets)
     }
 
-    /// Set both pUSD collateral (ERC-20) and CTF (ERC-1155) approvals for all trading contracts:
-    /// - Conditional Tokens contract (pUSD approval only)
-    /// - CTF Exchange
-    /// - Neg Risk CTF Exchange
-    /// - Neg Risk Adapter (if present)
-    ///
-    /// Proxy wallets use relayer submit flow (gasless); EOAs use direct RPC transactions.
+    /// Sends every missing trading approval (`wallet_setup_approval_requirements`, the
+    /// documented set) for the configured wallet: one relayer request for a Proxy, Safe or
+    /// Deposit Wallet (needs the Relayer API key), direct transactions for an EOA (needs POL for
+    /// gas). Nothing is sent when every approval is already in place.
     pub async fn set_all_trading_approvals(&self) -> Result<()> {
-        use polymarket_client_sdk_v2::types::address;
-
-        if self.signature_type == Some(3) {
-            anyhow::bail!(
-                "Trading approvals are not supported for POLY_SIGNATURE_TYPE=3 yet. Deposit wallets require signed WALLET batches."
+        let status = self.check_wallet_setup_approvals().await?;
+        let wallet_type = self.wallet_type_label();
+        if status.complete() {
+            eprintln!(
+                "All trading approvals are already set for {} wallet {}",
+                wallet_type, status.account
             );
-        }
-
-        const PUSD_ADDRESS: Address = address!("0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB");
-
-        let config = contract_config(POLYGON, false)
-            .ok_or_else(|| anyhow::anyhow!("Failed to get contract config from SDK"))?;
-        let neg_risk_config = contract_config(POLYGON, true)
-            .ok_or_else(|| anyhow::anyhow!("Failed to get neg risk contract config from SDK"))?;
-
-        let ctf_contract_address = config.conditional_tokens;
-        let (collateral_targets, operator_targets) = Self::trading_approval_targets(
-            ctf_contract_address,
-            config.exchange_v2.unwrap_or(config.exchange),
-            neg_risk_config
-                .exchange_v2
-                .unwrap_or(neg_risk_config.exchange),
-            neg_risk_config.neg_risk_adapter,
-        );
-
-        eprintln!(
-            "🔐 Setting approvals for {} collateral target(s) and {} operator target(s)",
-            collateral_targets.len(),
-            operator_targets.len()
-        );
-        eprintln!("   pUSD contract: {:#x}", PUSD_ADDRESS);
-        eprintln!("   CTF contract:  {:#x}", ctf_contract_address);
-
-        if self.proxy_wallet_address.is_some() {
-            // Single relayer submit with all approvals batched as proxy calls.
-            let mut calls: Vec<(AlloyAddress, String)> =
-                Vec::with_capacity(collateral_targets.len() + operator_targets.len());
-            for (name, target) in &collateral_targets {
-                eprintln!("   - {} ({:#x})", name, target);
-                calls.push((
-                    PUSD_ADDRESS,
-                    Self::encode_erc20_approve_call_data(*target, U256::MAX),
-                ));
-            }
-            for (_name, target) in &operator_targets {
-                calls.push((
-                    ctf_contract_address,
-                    Self::encode_set_approval_for_all_call_data(*target, true),
-                ));
-            }
-
-            let metadata = format!(
-                "Set pUSD+CTF approvals for {} collateral targets and {} operator targets",
-                collateral_targets.len(),
-                operator_targets.len()
-            );
-            let relayer_request = self
-                .build_relayer_request_for_calls(calls, metadata.as_str())
-                .await?;
-            let _ = self
-                .submit_relayer_redeem_request(relayer_request, "Relayer approvals batch", true)
-                .await?;
-            eprintln!("✅ Relayer approval batch confirmed");
             return Ok(());
         }
-
-        // EOA fallback path: submit direct on-chain txs.
-        let private_key = self
-            .private_key
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Private key required for direct approval txs"))?;
-        let signer = LocalSigner::from_str(private_key)
-            .context("Failed to create signer from private key")?
-            .with_chain_id(Some(POLYGON));
-        let mut provider_opt = None;
-        let mut last_connect_error: Option<anyhow::Error> = None;
-        for rpc_url in Self::polygon_rpc_http_urls() {
-            match ProviderBuilder::new()
-                .wallet(signer.clone())
-                .connect(rpc_url.as_str())
-                .await
-            {
-                Ok(provider) => {
-                    provider_opt = Some(provider);
-                    break;
-                }
-                Err(e) => {
-                    last_connect_error = Some(
-                        anyhow::Error::new(e)
-                            .context(format!("Failed to connect to Polygon RPC {}", rpc_url)),
-                    );
-                }
-            }
-        }
-        let provider = provider_opt.ok_or_else(|| {
-            last_connect_error.unwrap_or_else(|| {
-                anyhow::anyhow!("Failed to connect to Polygon RPC: no endpoint configured")
-            })
+        let route = WalletApprovalRoute::for_wallet_type(wallet_type).ok_or_else(|| {
+            anyhow::anyhow!("Unsupported wallet type for approvals: {}", wallet_type)
         })?;
-
-        let usdc = IERC20::new(PUSD_ADDRESS, provider.clone());
-        let ctf = IERC1155::new(ctf_contract_address, provider.clone());
-
-        for (name, target) in &collateral_targets {
-            eprintln!("   - {} ({:#x})", name, target);
-            let usdc_tx = usdc
-                .approve(*target, U256::MAX)
-                .send()
-                .await
-                .with_context(|| format!("pUSD approve send failed for {}", name))?
-                .watch()
-                .await
-                .with_context(|| format!("pUSD approve confirm failed for {}", name))?;
-            eprintln!("     ✅ pUSD approved tx={:#x}", usdc_tx);
+        eprintln!(
+            "Setting {} missing approval(s) for {} wallet {} via {}",
+            status.missing_calls.len(),
+            wallet_type,
+            status.account,
+            route.as_str()
+        );
+        for call in &status.missing_calls {
+            eprintln!("   - {} ({:#x})", call.contract_label(), call.spender);
         }
-
-        for (name, target) in &operator_targets {
-            let ctf_tx = ctf
-                .setApprovalForAll(*target, true)
-                .send()
-                .await
-                .with_context(|| format!("CTF setApprovalForAll send failed for {}", name))?
-                .watch()
-                .await
-                .with_context(|| format!("CTF setApprovalForAll confirm failed for {}", name))?;
-            eprintln!("     ✅ CTF approved tx={:#x}", ctf_tx);
+        match self
+            .send_wallet_approval_calls(route, status.missing_calls.as_slice(), wallet_type)
+            .await?
+        {
+            WalletApprovalSendOutcome::Sent => {}
+            WalletApprovalSendOutcome::InsufficientGas {
+                balance_wei,
+                needed_wei,
+            } => anyhow::bail!(
+                "EOA {} holds {} POL; the approval transactions need about {} POL for gas",
+                status.account,
+                Self::format_pol_wei(balance_wei),
+                Self::format_pol_wei(needed_wei)
+            ),
         }
-
-        eprintln!("✅ All direct approvals confirmed");
+        if let Err(e) = self.update_balance_allowance_for_collateral(true).await {
+            warn!(
+                "CLOB collateral allowance refresh after approvals failed: {:#}",
+                e
+            );
+        }
+        eprintln!("Approvals sent");
         Ok(())
     }
 
@@ -7669,11 +8791,26 @@ impl PolymarketApi {
         format!("0x{}", hex::encode(call_data))
     }
 
+    /// Token boundary guard: the CollateralOnramp only accepts USDC.e. Any other asset (in
+    /// particular native USDC) must never be submitted.
+    fn assert_onramp_wrap_asset_is_usdce(asset: AlloyAddress) -> Result<()> {
+        let usdce = Self::current_usdce_collateral_address()?;
+        if asset != usdce {
+            anyhow::bail!(
+                "refusing CollateralOnramp wrap for asset {:#x}: only USDC.e {:#x} is accepted",
+                asset,
+                usdce
+            );
+        }
+        Ok(())
+    }
+
     fn encode_collateral_onramp_wrap_call_data(
         asset: AlloyAddress,
         to: AlloyAddress,
         amount: U256,
-    ) -> String {
+    ) -> Result<String> {
+        Self::assert_onramp_wrap_asset_is_usdce(asset)?;
         let function_selector = Self::function_selector("wrap(address,address,uint256)");
         let mut encoded_params = Vec::with_capacity(96);
 
@@ -7683,51 +8820,47 @@ impl PolymarketApi {
 
         let mut call_data = function_selector.to_vec();
         call_data.extend_from_slice(&encoded_params);
-        format!("0x{}", hex::encode(call_data))
+        Ok(format!("0x{}", hex::encode(call_data)))
     }
 
-    /// Wrap USDC.e held by the configured proxy wallet into pUSD through the V2
-    /// Collateral Onramp. Amount is in 6-decimal base units.
+    /// Wrap USDC.e held by the configured proxy, safe or deposit wallet into pUSD through the
+    /// V2 Collateral Onramp. Amount is in 6-decimal base units.
     pub async fn wrap_usdce_to_pusd_base_units(
         &self,
         amount_base_units: u128,
     ) -> Result<RedeemResponse> {
         use polymarket_client_sdk_v2::types::address;
 
-        const USDCE_ADDRESS: Address = address!("0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174");
         const COLLATERAL_ONRAMP: Address = address!("0x93070a847efEf7F70739046A929D47a521F5B8ee");
 
         if amount_base_units == 0 {
             anyhow::bail!("wrap amount must be greater than zero");
         }
-        if self.signature_type == Some(3) {
-            anyhow::bail!(
-                "pUSD wrap is not supported for POLY_SIGNATURE_TYPE=3 yet. Deposit wallets require signed WALLET batches."
-            );
-        }
 
-        let proxy_wallet = self.configured_proxy_wallet_address()?.ok_or_else(|| {
-            anyhow::anyhow!("pUSD wrap currently requires POLY_PROXY_WALLET_ADDRESS")
-        })?;
+        // The wallet that holds the USDC.e and receives the pUSD.
+        let wallet = if self.signature_type == Some(3) {
+            self.resolve_deposit_wallet_address()?
+        } else {
+            self.configured_proxy_wallet_address()?.ok_or_else(|| {
+                anyhow::anyhow!("pUSD wrap currently requires POLY_PROXY_WALLET_ADDRESS")
+            })?
+        };
+        let usdce = Self::current_usdce_collateral_address()?;
         let amount = U256::from(amount_base_units);
 
         let calls = vec![
             (
-                USDCE_ADDRESS,
+                usdce,
                 Self::encode_erc20_approve_call_data(COLLATERAL_ONRAMP, amount),
             ),
             (
                 COLLATERAL_ONRAMP,
-                Self::encode_collateral_onramp_wrap_call_data(USDCE_ADDRESS, proxy_wallet, amount),
+                Self::encode_collateral_onramp_wrap_call_data(usdce, wallet, amount)?,
             ),
         ];
         let human_amount = Decimal::from(amount_base_units) / Decimal::from(1_000_000u64);
         let metadata = format!("Wrap {} USDC.e to pUSD", human_amount);
-        let relayer_request = self
-            .build_relayer_request_for_calls(calls, metadata.as_str())
-            .await?;
-
-        self.submit_relayer_redeem_request(relayer_request, "Relayer pUSD wrap", true)
+        self.submit_relayer_redeem_request(calls, metadata.as_str(), "Relayer pUSD wrap")
             .await
     }
 
@@ -7742,11 +8875,6 @@ impl PolymarketApi {
     /// - If using proxy_wallet_address: Uses relayer (gasless, no MATIC needed)
     /// - If NOT using proxy_wallet_address: The wallet derived from private_key needs MATIC
     pub async fn set_approval_for_all_clob(&self) -> Result<()> {
-        if self.signature_type == Some(3) {
-            anyhow::bail!(
-                "CTF approval is not supported for POLY_SIGNATURE_TYPE=3 yet. Deposit wallets require signed WALLET batches."
-            );
-        }
         // Get addresses from SDK's contract_config
         // Based on SDK example: https://github.com/Polymarket/rs-clob-client/blob/main/examples/approvals.rs
         // - config.conditional_tokens = CTF contract (where we call setApprovalForAll)
@@ -7770,11 +8898,10 @@ impl PolymarketApi {
             "   This will approve the Exchange contract to manage ALL your conditional tokens"
         );
 
-        // For proxy wallets, use relayer (gasless transactions)
-        // For EOA wallets, use direct RPC call
-        if let Some(proxy_addr) = &self.proxy_wallet_address {
-            eprintln!("   🔄 Using Polymarket relayer for proxy wallet (gasless transaction)");
-            eprintln!("   Proxy wallet: {}", proxy_addr);
+        // Proxy, Safe and Deposit wallets use the relayer (gasless); an EOA uses a direct RPC call.
+        if self.sends_wallet_actions_via_relayer() {
+            eprintln!("   🔄 Using Polymarket relayer for the smart wallet (gasless transaction)");
+            eprintln!("   Trading wallet: {}", self.trading_account_address()?);
 
             // Use relayer to execute setApprovalForAll from proxy wallet
             // Based on: https://docs.polymarket.com/developers/builders/relayer-client
@@ -7891,10 +9018,6 @@ impl PolymarketApi {
 
         eprintln!("   📝 Encoded call data: {}", call_data_hex);
 
-        // Use relayer for gasless transaction. The /execute path returns 404; the
-        // builder-relayer-client uses POST /submit. See: Polymarket/builder-relayer-client
-        const RELAYER_SUBMIT: &str = "https://relayer-v2.polymarket.com/submit";
-
         eprintln!("   📤 Sending setApprovalForAll transaction via relayer (POST /submit)...");
 
         // Build PROXY relayer request (official format).
@@ -7902,46 +9025,17 @@ impl PolymarketApi {
             "Set approval for all tokens - approve Exchange contract {:#x}",
             exchange_address
         );
-        let relayer_request = self
-            .build_proxy_relayer_request(
-                ctf_contract_address,
-                call_data_hex.as_str(),
+        let (transaction_id, response) = self
+            .submit_relayer_request_tracked(
+                vec![(ctf_contract_address, call_data_hex)],
                 metadata.as_str(),
-            )
-            .await?;
-
-        let body_string = serde_json::to_string(&relayer_request)
-            .context("Failed to serialize relayer request")?;
-        let (key, address) = self.relayer_api_key_primary_credentials()?.ok_or_else(|| {
-            anyhow::anyhow!("Polymarket relayer API credentials are required for approvals")
-        })?;
-        let response_text = self
-            .submit_relayer_redeem_request_with_api_key(
-                RELAYER_SUBMIT,
-                &body_string,
                 "Trading approval",
-                &key,
-                &address,
             )
             .await?;
-        // Parse relayer response
-        let relayer_response: serde_json::Value =
-            serde_json::from_str(&response_text).context("Failed to parse relayer response")?;
-
-        let transaction_id = relayer_response["transactionID"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("Missing transactionID in relayer response"))?;
-
-        eprintln!("   ✅ Successfully sent setApprovalForAll transaction via relayer!");
-        eprintln!("   Transaction ID: {}", transaction_id);
-        eprintln!(
-            "   💡 The relayer will execute this transaction from your proxy wallet (gasless)"
-        );
-
-        // Wait for transaction confirmation (like TypeScript SDK's response.wait())
-        eprintln!("   ⏳ Waiting for transaction confirmation...");
-        self.wait_for_relayer_transaction(transaction_id).await?;
-
+        if !response.success {
+            anyhow::bail!("Relayer transaction {transaction_id} still pending confirmation");
+        }
+        eprintln!("   Trading approval confirmed. Transaction ID: {transaction_id}");
         Ok(())
     }
 
@@ -8289,8 +9383,12 @@ impl PolymarketApi {
         // For BUY orders, check pUSD collateral balance and allowance before placing order.
         if matches!(side_enum, Side::Buy) {
             if self.is_deposit_wallet_mode() {
-                self.ensure_buy_collateral_ready(amount_decimal, "market BUY order")
-                    .await?;
+                self.ensure_buy_collateral_ready(
+                    amount_decimal,
+                    "market BUY order",
+                    Self::parse_u256_id(token_id, "token_id")?,
+                )
+                .await?;
             } else {
                 self.check_legacy_market_buy_collateral(amount_decimal)
                     .await?;
@@ -8609,130 +9707,105 @@ impl PolymarketApi {
         Ok(config.conditional_tokens)
     }
 
-    fn current_neg_risk_adapter_address() -> Result<Option<AlloyAddress>> {
-        let config = contract_config(POLYGON, true)
-            .ok_or_else(|| anyhow::anyhow!("Failed to get neg-risk contract config from SDK"))?;
-        Ok(config.neg_risk_adapter)
+    fn current_usdce_collateral_address() -> Result<AlloyAddress> {
+        AlloyAddress::parse_checksummed(POLYMARKET_USDCE_COLLATERAL_ADDRESS, None)
+            .context("Failed to parse USDC.e collateral address")
     }
 
-    fn encode_neg_risk_adapter_merge_call_data(
-        condition_id: &str,
-        pair_amount_shares: f64,
-    ) -> Result<String> {
-        let condition_id_clean = condition_id.strip_prefix("0x").unwrap_or(condition_id);
-        let condition_id_b256 = B256::from_str(condition_id_clean).context(format!(
-            "Failed to parse condition_id to B256: {}",
-            condition_id
-        ))?;
-        let amount_raw = (pair_amount_shares.max(0.0) * 1_000_000.0).floor();
-        if !amount_raw.is_finite() || amount_raw < 1.0 {
-            anyhow::bail!(
-                "merge pair amount too small or invalid: pair_shares={}",
-                pair_amount_shares
-            );
-        }
-        let amount_raw_u128 = amount_raw as u128;
-
-        // Neg-risk adapter overload: mergePositions(bytes32,uint256)
-        let function_selector = Self::function_selector("mergePositions(bytes32,uint256)");
-        let mut encoded_params = Vec::new();
-        encoded_params.extend_from_slice(condition_id_b256.as_slice());
-        encoded_params.extend_from_slice(&U256::from(amount_raw_u128).to_be_bytes::<32>());
-
-        let mut call_data = function_selector.to_vec();
-        call_data.extend_from_slice(&encoded_params);
-        Ok(format!("0x{}", hex::encode(&call_data)))
+    fn current_neg_risk_ctf_collateral_adapter_address() -> Result<AlloyAddress> {
+        AlloyAddress::parse_checksummed(POLYMARKET_NEG_RISK_CTF_COLLATERAL_ADAPTER_ADDRESS, None)
+            .context("Failed to parse neg-risk CTF collateral adapter address")
     }
 
-    fn encode_neg_risk_adapter_redeem_call_data(
-        condition_id: &str,
-        amounts_raw: &[u128],
-    ) -> Result<String> {
-        if amounts_raw.is_empty() {
-            anyhow::bail!("neg-risk redeem requires at least one amount");
-        }
-        let condition_id_clean = condition_id.strip_prefix("0x").unwrap_or(condition_id);
-        let condition_id_b256 = B256::from_str(condition_id_clean).context(format!(
-            "Failed to parse condition_id to B256: {}",
-            condition_id
-        ))?;
-
-        // Neg-risk adapter overload: redeemPositions(bytes32,uint256[])
-        let function_selector = Self::function_selector("redeemPositions(bytes32,uint256[])");
-        let mut encoded_params = Vec::new();
-        encoded_params.extend_from_slice(condition_id_b256.as_slice());
-
-        // Dynamic array offset: 2 args in static head => 64 bytes.
-        let array_offset = 32 * 2;
-        encoded_params.extend_from_slice(&U256::from(array_offset).to_be_bytes::<32>());
-        encoded_params.extend_from_slice(&U256::from(amounts_raw.len()).to_be_bytes::<32>());
-        for amount in amounts_raw {
-            encoded_params.extend_from_slice(&U256::from(*amount).to_be_bytes::<32>());
-        }
-
-        let mut call_data = function_selector.to_vec();
-        call_data.extend_from_slice(&encoded_params);
-        Ok(format!("0x{}", hex::encode(&call_data)))
+    /// Full Polymarket Protocol V2 id shape (docs.polymarket.com/resources/onchain-position-data):
+    /// the reserved bits 40..=103 clear (the SDK `is_v2_position_id` test) and a current module
+    /// id 1..=3 in the top byte. A keccak CTF condition or token id has this shape with odds of
+    /// about 2^-70, and small test ids such as 1234 do not match.
+    fn is_v2_shaped_id(id: U256) -> bool {
+        let reserved_bits: U256 = U256::from(u64::MAX) << 40usize;
+        (id & reserved_bits).is_zero() && (1..=3).contains(&id.to_be_bytes::<32>()[0])
     }
 
-    fn market_token_ids_for_redeem(market: &crate::models::MarketDetails) -> Vec<String> {
-        let mut token_ids: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
+    /// True when `token_id` is a Polymarket Protocol V2 position id. Polymarket's AutoRedeemer
+    /// collects V2 winnings, so the bot never redeems or merges these positions itself.
+    pub fn is_v2_position_token_id(token_id: &str) -> bool {
+        Self::parse_u256_id(token_id, "token_id")
+            .map(Self::is_v2_shaped_id)
+            .unwrap_or(false)
+    }
 
-        for token in market.tokens.iter() {
-            let token_id = token.token_id.trim();
-            if token_id.is_empty() {
-                continue;
+    /// True for a redeem or merge target the bot leaves to Polymarket's AutoRedeemer: any V2
+    /// token id given, or a V2 condition id. Callers skip it before any read, signing or relayer
+    /// request. Logged once per condition.
+    pub fn skip_v2_redeem_target(condition_id: &str, token_ids: &[&str]) -> bool {
+        let clean = condition_id.trim();
+        let condition = B256::from_str(clean.strip_prefix("0x").unwrap_or(clean))
+            .ok()
+            .map(|id| U256::from_be_slice(id.as_slice()));
+        let v2 = token_ids
+            .iter()
+            .filter_map(|id| Self::parse_u256_id(id, "token_id").ok())
+            .chain(condition)
+            .any(Self::is_v2_shaped_id);
+        if v2 {
+            // Canonical key (lowercase, 0x-prefixed); the set is cleared at 10,000 entries.
+            let key = format!(
+                "0x{}",
+                clean.trim_start_matches("0x").trim_start_matches("0X")
+            )
+            .to_ascii_lowercase();
+            static LOGGED: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+            let mut logged = LOGGED
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if logged.len() >= 10_000 {
+                logged.clear();
             }
-            if seen.insert(token_id.to_string()) {
-                token_ids.push(token_id.to_string());
+            if logged.insert(key.clone()) {
+                info!("V2 position left to Polymarket auto-redemption: condition {key}");
             }
         }
-
-        token_ids
+        v2
     }
 
-    async fn encode_neg_risk_adapter_redeem_call_data_for_market(
-        &self,
-        condition_id: &str,
-        market: &crate::models::MarketDetails,
-    ) -> Result<String> {
-        let token_ids = Self::market_token_ids_for_redeem(market);
-        if token_ids.is_empty() {
-            anyhow::bail!(
-                "neg-risk redeem could not resolve outcome token ids for condition {}",
-                condition_id
-            );
-        }
+    /// `skip_v2_redeem_target` over every outcome token of a market already read.
+    pub fn skip_v2_market(condition_id: &str, market: &MarketDetails) -> bool {
+        let tokens: Vec<&str> = market
+            .tokens
+            .iter()
+            .map(|token| token.token_id.as_str())
+            .collect();
+        Self::skip_v2_redeem_target(condition_id, &tokens)
+    }
 
-        let mut amounts_raw: Vec<u128> = Vec::with_capacity(token_ids.len());
-        for token_id in token_ids {
-            let balance = self
-                .check_balance_only(token_id.as_str())
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed balance lookup for neg-risk redeem token {} (condition {})",
-                        token_id, condition_id
-                    )
-                })?;
-            let normalized = if balance.is_sign_negative() {
-                Decimal::ZERO
-            } else {
-                balance.round_dp_with_strategy(0, RoundingStrategy::ToZero)
-            };
-            let units_raw = normalized.to_string().parse::<u128>().unwrap_or(0);
-            amounts_raw.push(units_raw);
+    /// Conditions of a wallet scan left to Polymarket auto-redemption: a V2 condition id, or a
+    /// V2 token in ANY of that condition's rows. Every row of such a condition is skipped.
+    pub fn v2_redeem_conditions(rows: &[WalletRedeemablePosition]) -> HashSet<String> {
+        let mut tokens: HashMap<&str, Vec<&str>> = HashMap::new();
+        for row in rows {
+            tokens
+                .entry(row.condition_id.as_str())
+                .or_default()
+                .push(row.token_id.as_str());
         }
+        tokens
+            .into_iter()
+            .filter(|(condition_id, token_ids)| {
+                Self::skip_v2_redeem_target(condition_id, token_ids)
+            })
+            .map(|(condition_id, _)| condition_id.to_string())
+            .collect()
+    }
 
-        if amounts_raw.iter().all(|amount| *amount == 0) {
-            anyhow::bail!(
-                "neg-risk redeem has zero balances for all outcomes (condition {})",
-                condition_id
-            );
-        }
-
-        Self::encode_neg_risk_adapter_redeem_call_data(condition_id, amounts_raw.as_slice())
+    /// CTF (V1) calldata never carries a V2 condition id.
+    fn ensure_ctf_condition_id(condition_id: B256) -> Result<()> {
+        anyhow::ensure!(
+            !Self::is_v2_shaped_id(U256::from_be_slice(condition_id.as_slice())),
+            "refusing to encode Polymarket V2 condition {} as a CTF call",
+            condition_id
+        );
+        Ok(())
     }
 
     fn function_selector(signature: &str) -> [u8; 4] {
@@ -8745,13 +9818,16 @@ impl PolymarketApi {
             .context("Failed to parse pUSD address")
     }
 
-    fn encode_redeem_positions_call_data(condition_id: &str) -> Result<String> {
-        let collateral_token = Self::current_collateral_token_address()?;
+    fn encode_redeem_positions_call_data(
+        condition_id: &str,
+        collateral_token: AlloyAddress,
+    ) -> Result<String> {
         let condition_id_clean = condition_id.strip_prefix("0x").unwrap_or(condition_id);
         let condition_id_b256 = B256::from_str(condition_id_clean).context(format!(
             "Failed to parse condition_id to B256: {}",
             condition_id
         ))?;
+        Self::ensure_ctf_condition_id(condition_id_b256)?;
         let parent_collection_id = B256::ZERO;
         let index_sets = [U256::from(1), U256::from(2)];
 
@@ -8778,16 +9854,33 @@ impl PolymarketApi {
         Ok(format!("0x{}", hex::encode(&call_data)))
     }
 
+    /// V1 (CTF) markets redeem for pUSD through their standard or neg-risk collateral adapter.
+    fn redeem_call(condition_id: &str, neg_risk: bool) -> Result<(AlloyAddress, String)> {
+        let target = if neg_risk {
+            Self::current_neg_risk_ctf_collateral_adapter_address()?
+        } else {
+            Self::parse_hex_address(POLYMARKET_CTF_COLLATERAL_ADAPTER_ADDRESS)?
+        };
+        Ok((
+            target,
+            Self::encode_redeem_positions_call_data(
+                condition_id,
+                Self::current_collateral_token_address()?,
+            )?,
+        ))
+    }
+
     fn encode_merge_positions_call_data(
         condition_id: &str,
         pair_amount_shares: f64,
+        collateral_token: AlloyAddress,
     ) -> Result<String> {
-        let collateral_token = Self::current_collateral_token_address()?;
         let condition_id_clean = condition_id.strip_prefix("0x").unwrap_or(condition_id);
         let condition_id_b256 = B256::from_str(condition_id_clean).context(format!(
             "Failed to parse condition_id to B256: {}",
             condition_id
         ))?;
+        Self::ensure_ctf_condition_id(condition_id_b256)?;
         let parent_collection_id = B256::ZERO;
         let partition = [U256::from(1), U256::from(2)];
         let amount_raw = (pair_amount_shares.max(0.0) * 1_000_000.0).floor();
@@ -8822,6 +9915,27 @@ impl PolymarketApi {
         let mut call_data = function_selector.to_vec();
         call_data.extend_from_slice(&encoded_params);
         Ok(format!("0x{}", hex::encode(&call_data)))
+    }
+
+    /// V1 (CTF) merge routing, matching `redeem_call`.
+    fn merge_call(
+        condition_id: &str,
+        pair_amount_shares: f64,
+        neg_risk: bool,
+    ) -> Result<(AlloyAddress, String)> {
+        let target = if neg_risk {
+            Self::current_neg_risk_ctf_collateral_adapter_address()?
+        } else {
+            Self::parse_hex_address(POLYMARKET_CTF_COLLATERAL_ADAPTER_ADDRESS)?
+        };
+        Ok((
+            target,
+            Self::encode_merge_positions_call_data(
+                condition_id,
+                pair_amount_shares,
+                Self::current_collateral_token_address()?,
+            )?,
+        ))
     }
 
     async fn submit_relayer_redeem_request_with_api_key(
@@ -8865,10 +9979,26 @@ impl PolymarketApi {
 
     async fn submit_relayer_redeem_request(
         &self,
-        relayer_request: serde_json::Value,
+        calls: Vec<(AlloyAddress, String)>,
+        metadata: &str,
         context_label: &str,
-        _allow_relayer_api_key_fallback: bool,
     ) -> Result<RedeemResponse> {
+        self.submit_relayer_request_tracked(calls, metadata, context_label)
+            .await
+            .map(|(_, response)| response)
+    }
+
+    /// Holds the wallet nonce lock from signing through the confirmation wait.
+    async fn submit_relayer_request_tracked(
+        &self,
+        calls: Vec<(AlloyAddress, String)>,
+        metadata: &str,
+        context_label: &str,
+    ) -> Result<(String, RedeemResponse)> {
+        let _guard = self.relayer_nonce_lock.lock().await;
+        let relayer_request = self
+            .build_relayer_request_for_calls(calls, metadata)
+            .await?;
         let (key, address) = self.relayer_api_key_primary_credentials()?.ok_or_else(|| {
             anyhow::anyhow!("This wallet operation requires your Polymarket RELAYER_API_KEY and RELAYER_API_KEY_ADDRESS. Configure them in wallet settings; EVPOLY onboarding is no longer used.")
         })?;
@@ -8888,86 +10018,54 @@ impl PolymarketApi {
         let transaction_id = relayer_response["transactionID"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("Missing transactionID in relayer response"))?;
-        self.check_relayer_transaction(transaction_id).await
+        let response = self.check_relayer_transaction(transaction_id).await?;
+        Ok((transaction_id.to_string(), response))
     }
 
     /// Redeem winning conditional tokens after market resolution.
+    /// V2 positions are refused: Polymarket's AutoRedeemer collects them.
     pub async fn redeem_tokens(
         &self,
         condition_id: &str,
-        _token_id: &str,
+        token_id: &str,
         outcome: &str,
     ) -> Result<RedeemResponse> {
+        if Self::skip_v2_redeem_target(condition_id, &[token_id]) {
+            anyhow::bail!("V2 position left to Polymarket auto-redemption");
+        }
         eprintln!(
             "🔄 Redeeming tokens for condition {} (outcome: {})",
             condition_id, outcome
         );
-        let ctf_call_data_hex = Self::encode_redeem_positions_call_data(condition_id)?;
-        let mut is_neg_risk = false;
-        let mut adapter_call_data_hex: Option<String> = None;
-        if let Ok(market) = self.get_market(condition_id).await {
-            is_neg_risk = market.neg_risk;
-            if is_neg_risk {
-                match self
-                    .encode_neg_risk_adapter_redeem_call_data_for_market(condition_id, &market)
-                    .await
-                {
-                    Ok(call_data_hex) => adapter_call_data_hex = Some(call_data_hex),
-                    Err(err) => warn!(
-                        "Failed to build neg-risk redeem adapter payload for condition {}: {}. Falling back to CTF redeem.",
-                        condition_id, err
-                    ),
-                }
-            }
+        let market = self.get_market(condition_id).await.map_err(|err| {
+            anyhow::anyhow!(
+                "market lookup failed for {condition_id}; neg_risk unknown, left pending: {err}"
+            )
+        })?;
+        if Self::skip_v2_market(condition_id, &market) {
+            anyhow::bail!("V2 position left to Polymarket auto-redemption");
         }
-
-        let mut attempts: Vec<(AlloyAddress, String, &'static str)> = Vec::new();
-        if is_neg_risk {
-            if let (Ok(Some(adapter)), Some(adapter_call)) = (
-                Self::current_neg_risk_adapter_address(),
-                adapter_call_data_hex.clone(),
-            ) {
-                attempts.push((adapter, adapter_call, "Relayer neg-risk redemption"));
-            }
-        }
-        let ctf_address = Self::current_ctf_contract_address()?;
-        attempts.push((ctf_address, ctf_call_data_hex, "Relayer redemption"));
-
-        let mut last_err: Option<anyhow::Error> = None;
-        let mut attempted: std::collections::HashSet<AlloyAddress> =
-            std::collections::HashSet::new();
-        for (target, call_data_hex, context_label) in attempts {
-            if !attempted.insert(target) {
-                continue;
-            }
-            let metadata = format!(
-                "Redeem {} token for condition {} via {}",
-                outcome, condition_id, target
-            );
-            let relayer_request = self
-                .build_proxy_relayer_request(target, call_data_hex.as_str(), metadata.as_str())
-                .await?;
-            match self
-                .submit_relayer_redeem_request(relayer_request, context_label, true)
-                .await
-            {
-                Ok(resp) => return Ok(resp),
-                Err(e) => {
-                    warn!(
-                        "Redeem attempt failed for condition {} via {}: {}",
-                        condition_id, target, e
-                    );
-                    last_err = Some(e);
-                }
-            }
-        }
-
-        Err(last_err
-            .unwrap_or_else(|| anyhow::anyhow!("Redeem failed: no target contract available")))
+        let is_neg_risk = market.neg_risk;
+        let (target, call_data_hex) = Self::redeem_call(condition_id, is_neg_risk)?;
+        let context_label = if is_neg_risk {
+            "Relayer neg-risk redemption"
+        } else {
+            "Relayer redemption"
+        };
+        let metadata = format!(
+            "Redeem {} token for condition {} via {:#x}",
+            outcome, condition_id, target
+        );
+        self.submit_relayer_redeem_request(
+            vec![(target, call_data_hex)],
+            metadata.as_str(),
+            context_label,
+        )
+        .await
     }
 
     /// Batch redeem multiple resolved conditions in one relayer submit request.
-    /// This builds one proxy transaction containing multiple redeemPositions calls.
+    /// V2 conditions are skipped: Polymarket's AutoRedeemer collects them.
     pub async fn redeem_tokens_batch(
         &self,
         conditions: &[RedeemConditionRequest],
@@ -8975,42 +10073,32 @@ impl PolymarketApi {
         if conditions.is_empty() {
             anyhow::bail!("redeem_tokens_batch called with empty conditions");
         }
+        if conditions
+            .iter()
+            .all(|item| Self::skip_v2_redeem_target(item.condition_id.as_str(), &[]))
+        {
+            anyhow::bail!("V2 position left to Polymarket auto-redemption");
+        }
 
-        let ctf_address = Self::current_ctf_contract_address()?;
-        let adapter_address = Self::current_neg_risk_adapter_address().ok().flatten();
         let mut seen: HashSet<String> = HashSet::new();
         let mut calls: Vec<(AlloyAddress, String)> = Vec::with_capacity(conditions.len());
         let mut label_preview: Vec<String> = Vec::new();
         for item in conditions {
             let normalized = item.condition_id.trim().to_string();
-            if normalized.is_empty() || !seen.insert(normalized.clone()) {
+            if normalized.is_empty()
+                || Self::skip_v2_redeem_target(normalized.as_str(), &[])
+                || !seen.insert(normalized.clone())
+            {
                 continue;
             }
-            let mut target = ctf_address;
-            let mut call_data_hex = Self::encode_redeem_positions_call_data(normalized.as_str())?;
-            if let Some(adapter) = adapter_address {
-                if let Ok(market) = self.get_market(normalized.as_str()).await {
-                    if market.neg_risk {
-                        match self
-                            .encode_neg_risk_adapter_redeem_call_data_for_market(
-                                normalized.as_str(),
-                                &market,
-                            )
-                            .await
-                        {
-                            Ok(adapter_call) => {
-                                target = adapter;
-                                call_data_hex = adapter_call;
-                            }
-                            Err(err) => warn!(
-                                "Failed to build neg-risk redeem adapter payload for condition {}: {}. Falling back to CTF redeem.",
-                                normalized, err
-                            ),
-                        }
-                    }
-                }
+            let Ok(market) = self.get_market(normalized.as_str()).await else {
+                continue;
+            };
+            if Self::skip_v2_market(normalized.as_str(), &market) {
+                continue;
             }
-            calls.push((target, call_data_hex));
+            let is_neg_risk = market.neg_risk;
+            calls.push(Self::redeem_call(normalized.as_str(), is_neg_risk)?);
             if label_preview.len() < 4 {
                 label_preview.push(format!(
                     "{}:{}",
@@ -9020,7 +10108,7 @@ impl PolymarketApi {
             }
         }
         if calls.is_empty() {
-            anyhow::bail!("redeem_tokens_batch has no unique condition ids to submit");
+            anyhow::bail!("redeem_tokens_batch has no unique V1 condition ids to submit");
         }
 
         let metadata = format!(
@@ -9037,75 +10125,50 @@ impl PolymarketApi {
             "🔄 Batch redeem submit: {} unique conditions in one relayer request",
             calls.len()
         );
-        let relayer_request = self
-            .build_relayer_request_for_calls(calls, metadata.as_str())
-            .await?;
-        self.submit_relayer_redeem_request(relayer_request, "Relayer batch redemption", true)
+        self.submit_relayer_redeem_request(calls, metadata.as_str(), "Relayer batch redemption")
             .await
     }
 
-    /// Merge complete sets of Up and Down tokens for a condition into USDC.
-    /// Burns `pair_amount_shares` of complete sets via CTF mergePositions.
+    /// Merge complete sets of Up and Down tokens for a condition back into collateral.
+    /// Burns `pair_amount_shares` of complete sets via mergePositions. V2 conditions are refused.
     pub async fn merge_complete_sets(
         &self,
         condition_id: &str,
         pair_amount_shares: f64,
     ) -> Result<RedeemResponse> {
+        if Self::skip_v2_redeem_target(condition_id, &[]) {
+            anyhow::bail!("V2 position left to Polymarket auto-redemption");
+        }
         eprintln!(
             "🔄 Merging complete sets for condition {} (pair_shares: {:.6})",
             condition_id, pair_amount_shares
         );
-        let ctf_call_data_hex =
-            Self::encode_merge_positions_call_data(condition_id, pair_amount_shares)?;
-        let adapter_call_data_hex =
-            Self::encode_neg_risk_adapter_merge_call_data(condition_id, pair_amount_shares).ok();
-        let mut is_neg_risk = false;
-        if let Ok(market) = self.get_market(condition_id).await {
-            is_neg_risk = market.neg_risk;
+        let market = self.get_market(condition_id).await.map_err(|err| {
+            anyhow::anyhow!(
+                "market lookup failed for {condition_id}; neg_risk unknown, left pending: {err}"
+            )
+        })?;
+        if Self::skip_v2_market(condition_id, &market) {
+            anyhow::bail!("V2 position left to Polymarket auto-redemption");
         }
-
-        let mut attempts: Vec<(AlloyAddress, String, &'static str)> = Vec::new();
-        if is_neg_risk {
-            if let (Ok(Some(adapter)), Some(adapter_call)) = (
-                Self::current_neg_risk_adapter_address(),
-                adapter_call_data_hex.clone(),
-            ) {
-                attempts.push((adapter, adapter_call, "Relayer neg-risk merge"));
-            }
-        }
-        let ctf_address = Self::current_ctf_contract_address()?;
-        attempts.push((ctf_address, ctf_call_data_hex, "Relayer merge"));
-
-        let mut last_err: Option<anyhow::Error> = None;
-        let mut attempted: std::collections::HashSet<AlloyAddress> =
-            std::collections::HashSet::new();
-        for (target, call_data_hex, context_label) in attempts {
-            if !attempted.insert(target) {
-                continue;
-            }
-            let metadata = format!(
-                "Merge {:.6} complete sets for condition {} via {}",
-                pair_amount_shares, condition_id, target
-            );
-            let relayer_request = self
-                .build_proxy_relayer_request(target, call_data_hex.as_str(), metadata.as_str())
-                .await?;
-            match self
-                .submit_relayer_redeem_request(relayer_request, context_label, true)
-                .await
-            {
-                Ok(resp) => return Ok(resp),
-                Err(e) => {
-                    warn!(
-                        "Merge attempt failed for condition {} via {}: {}",
-                        condition_id, target, e
-                    );
-                    last_err = Some(e);
-                }
-            }
-        }
-        Err(last_err
-            .unwrap_or_else(|| anyhow::anyhow!("Merge failed: no target contract available")))
+        let is_neg_risk = market.neg_risk;
+        let (target, call_data_hex) =
+            Self::merge_call(condition_id, pair_amount_shares, is_neg_risk)?;
+        let context_label = if is_neg_risk {
+            "Relayer neg-risk merge"
+        } else {
+            "Relayer merge"
+        };
+        let metadata = format!(
+            "Merge {:.6} complete sets for condition {} via {:#x}",
+            pair_amount_shares, condition_id, target
+        );
+        self.submit_relayer_redeem_request(
+            vec![(target, call_data_hex)],
+            metadata.as_str(),
+            context_label,
+        )
+        .await
     }
 
     pub async fn merge_complete_sets_batch(
@@ -9115,8 +10178,12 @@ impl PolymarketApi {
         if conditions.is_empty() {
             anyhow::bail!("merge_complete_sets_batch called with empty conditions");
         }
-        let ctf_address = Self::current_ctf_contract_address()?;
-        let adapter_address = Self::current_neg_risk_adapter_address().ok().flatten();
+        if conditions
+            .iter()
+            .any(|item| Self::skip_v2_redeem_target(item.condition_id.as_str(), &[]))
+        {
+            anyhow::bail!("V2 position left to Polymarket auto-redemption");
+        }
         let mut seen: HashSet<String> = HashSet::new();
         let mut calls: Vec<(AlloyAddress, String)> = Vec::with_capacity(conditions.len());
         let mut label_preview: Vec<String> = Vec::new();
@@ -9131,23 +10198,19 @@ impl PolymarketApi {
                 continue;
             }
 
-            let mut target = ctf_address;
-            let mut call_data_hex =
-                Self::encode_merge_positions_call_data(normalized.as_str(), item.pair_shares)?;
-            if let Some(adapter) = adapter_address {
-                if let Ok(market) = self.get_market(normalized.as_str()).await {
-                    if market.neg_risk {
-                        if let Ok(adapter_call) = Self::encode_neg_risk_adapter_merge_call_data(
-                            normalized.as_str(),
-                            item.pair_shares,
-                        ) {
-                            target = adapter;
-                            call_data_hex = adapter_call;
-                        }
-                    }
-                }
+            let market = self
+                .get_market(normalized.as_str())
+                .await
+                .map_err(|err| anyhow::anyhow!("market lookup failed for {normalized}: {err}"))?;
+            if Self::skip_v2_market(normalized.as_str(), &market) {
+                anyhow::bail!("V2 market for {normalized} is ineligible for merge");
             }
-            calls.push((target, call_data_hex));
+            let is_neg_risk = market.neg_risk;
+            calls.push(Self::merge_call(
+                normalized.as_str(),
+                item.pair_shares,
+                is_neg_risk,
+            )?);
             if label_preview.len() < 4 {
                 label_preview.push(format!(
                     "{}:{:.3}",
@@ -9171,10 +10234,7 @@ impl PolymarketApi {
                 String::new()
             }
         );
-        let relayer_request = self
-            .build_relayer_request_for_calls(calls, metadata.as_str())
-            .await?;
-        self.submit_relayer_redeem_request(relayer_request, "Relayer batch merge", true)
+        self.submit_relayer_redeem_request(calls, metadata.as_str(), "Relayer batch merge")
             .await
     }
 }
@@ -9364,70 +10424,6 @@ mod tests {
     use polymarket_client_sdk_v2::clob::types::Order as ClobOrder;
     use std::borrow::Cow;
 
-    fn start_clob_endgame_share_market_test_server(
-        token_id: U256,
-    ) -> (String, std::thread::JoinHandle<()>) {
-        let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("bind endgame share server");
-        let addr = listener.local_addr().expect("endgame share server addr");
-        listener
-            .set_nonblocking(true)
-            .expect("endgame share server nonblocking");
-        let token_id_text = token_id.to_string();
-        let handle = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(10_000);
-            let mut saw_version = false;
-            let mut saw_neg_risk = false;
-            let mut saw_book = false;
-            loop {
-                match listener.accept() {
-                    Ok((mut stream, _addr)) => {
-                        let mut buf = [0_u8; 2048];
-                        let n = std::io::Read::read(&mut stream, &mut buf)
-                            .expect("read endgame share request");
-                        let request = String::from_utf8_lossy(&buf[..n]);
-                        let body = if request.starts_with("GET /version ") {
-                            saw_version = true;
-                            r#"{"version":2}"#.to_string()
-                        } else if request.starts_with("GET /neg-risk?") {
-                            saw_neg_risk = true;
-                            r#"{"neg_risk":false}"#.to_string()
-                        } else if request.starts_with("GET /book?") {
-                            assert!(
-                                request.contains(format!("token_id={token_id_text}").as_str()),
-                                "unexpected book request: {request}"
-                            );
-                            saw_book = true;
-                            format!(
-                                r#"{{"market":"0xbd31dc8a20211944f6b70f31557f1001557b59905b7738480ca09bd4532f84af","asset_id":"{token_id_text}","timestamp":"1000","bids":[],"asks":[{{"price":"0.89","size":"100"}}],"min_order_size":"5","neg_risk":false,"tick_size":"0.01"}}"#
-                            )
-                        } else {
-                            panic!("unexpected request: {request}");
-                        };
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        std::io::Write::write_all(&mut stream, response.as_bytes())
-                            .expect("write endgame share response");
-                        if saw_version && saw_neg_risk && saw_book {
-                            return;
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        if std::time::Instant::now() >= deadline {
-                            panic!("endgame share server did not receive expected requests");
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Err(err) => panic!("endgame share server accept failed: {err}"),
-                }
-            }
-        });
-        (format!("http://{addr}"), handle)
-    }
-
     #[test]
     fn best_bid_ask_from_orderbook_handles_worst_first_arrays() {
         let orderbook = OrderBook {
@@ -9467,139 +10463,6 @@ mod tests {
     }
 
     #[test]
-    fn binance_proxy_resolution_uses_short_interval_for_endgame_windows() {
-        assert_eq!(
-            PolymarketApi::binance_interval_for_proxy_resolution("ETH", "5m"),
-            Some(("1s", 1))
-        );
-        assert_eq!(
-            PolymarketApi::binance_interval_for_proxy_resolution("ETH", "15m"),
-            Some(("1s", 1))
-        );
-        assert_eq!(
-            PolymarketApi::binance_interval_for_proxy_resolution("ETH", "1h"),
-            Some(("1m", 60))
-        );
-        assert_eq!(
-            PolymarketApi::binance_interval_for_proxy_resolution("ETH", "4h"),
-            Some(("1m", 60))
-        );
-        assert_eq!(
-            PolymarketApi::binance_interval_for_proxy_resolution("ETH", "1d"),
-            Some(("1h", 3_600))
-        );
-    }
-
-    #[test]
-    fn coinbase_proxy_resolution_uses_live_minute_buckets_for_endgame_windows() {
-        assert_eq!(
-            PolymarketApi::coinbase_granularity_for_proxy_resolution("5m"),
-            Some(60)
-        );
-        assert_eq!(
-            PolymarketApi::coinbase_granularity_for_proxy_resolution("15m"),
-            Some(60)
-        );
-        assert_eq!(
-            PolymarketApi::coinbase_granularity_for_proxy_resolution("1h"),
-            Some(60)
-        );
-        assert_eq!(
-            PolymarketApi::coinbase_granularity_for_proxy_resolution("4h"),
-            Some(60)
-        );
-        assert_eq!(
-            PolymarketApi::coinbase_granularity_for_proxy_resolution("1d"),
-            Some(3_600)
-        );
-    }
-
-    #[test]
-    fn coinbase_query_timestamp_uses_utc_z_suffix() {
-        assert_eq!(
-            PolymarketApi::coinbase_query_timestamp(1_781_882_400).unwrap(),
-            "2026-06-19T15:20:00Z"
-        );
-    }
-
-    #[test]
-    fn hype_binance_proxy_resolution_uses_futures_supported_minute_buckets() {
-        assert_eq!(
-            PolymarketApi::binance_interval_for_proxy_resolution("HYPE", "5m"),
-            Some(("1m", 60))
-        );
-        assert_eq!(
-            PolymarketApi::binance_interval_for_proxy_resolution("HYPE", "15m"),
-            Some(("1m", 60))
-        );
-        assert_eq!(
-            PolymarketApi::binance_interval_for_proxy_resolution("HYPE", "1d"),
-            Some(("1h", 3_600))
-        );
-    }
-
-    #[test]
-    fn binance_open_close_excludes_next_period_boundary_candle() {
-        let rows = vec![
-            vec![
-                serde_json::json!(1_000_i64),
-                serde_json::json!("100.0"),
-                Value::Null,
-                Value::Null,
-                serde_json::json!("101.0"),
-            ],
-            vec![
-                serde_json::json!(2_000_i64),
-                serde_json::json!("101.0"),
-                Value::Null,
-                Value::Null,
-                serde_json::json!("102.0"),
-            ],
-            vec![
-                serde_json::json!(3_000_i64),
-                serde_json::json!("999.0"),
-                Value::Null,
-                Value::Null,
-                serde_json::json!("999.0"),
-            ],
-        ];
-
-        let open_close = PolymarketApi::binance_open_close_from_kline_rows(rows, 1_000, 3_000);
-
-        assert_eq!(open_close, Some((100.0, 102.0)));
-    }
-
-    #[test]
-    fn binance_open_close_requires_exact_open_candle() {
-        let rows = vec![vec![
-            serde_json::json!(2_000_i64),
-            serde_json::json!("101.0"),
-            Value::Null,
-            Value::Null,
-            serde_json::json!("102.0"),
-        ]];
-
-        let open_close = PolymarketApi::binance_open_close_from_kline_rows(rows, 1_000, 3_000);
-
-        assert_eq!(open_close, None);
-    }
-
-    #[test]
-    fn coinbase_open_close_requires_exact_open_candle() {
-        let rows = vec![vec![
-            serde_json::json!(2_000_i64),
-            Value::Null,
-            Value::Null,
-            serde_json::json!(101.0),
-            serde_json::json!(102.0),
-        ]];
-
-        let open_close = PolymarketApi::coinbase_open_close_from_candle_rows(rows, 1_000, 3_000);
-
-        assert_eq!(open_close, None);
-    }
-
-    #[test]
     fn detects_fak_no_match_rejection() {
         let error = anyhow::anyhow!(
             "Failed to post V2 order: Status: error(400 Bad Request) making POST call to /order with {{\"error\":\"no orders found to match with FAK order. FAK orders are partially filled or killed if no match is found.\"}}"
@@ -9609,7 +10472,9 @@ mod tests {
 
     #[test]
     fn deposit_wallet_auth_uses_poly1271_and_funder_precedence() {
-        let api = PolymarketApi::new(
+        // POLY_DEPOSIT_WALLET_ADDRESS is the funder; POLY_FUNDER_WALLET_ADDRESS is an alias that
+        // may repeat it in any hex case. Two different wallets are refused.
+        let conflicting = PolymarketApi::new(
             "https://gamma-api.polymarket.com".to_string(),
             "https://clob.polymarket.com".to_string(),
             None,
@@ -9618,17 +10483,35 @@ mod tests {
             Some("0x3333333333333333333333333333333333333333".to_string()),
             Some(3),
         );
+        let error = conflicting
+            .resolve_clob_auth_config()
+            .expect_err("deposit wallet and alias disagree");
+        assert!(error.to_string().contains("name different wallets"));
+
+        let api = PolymarketApi::new(
+            "https://gamma-api.polymarket.com".to_string(),
+            "https://clob.polymarket.com".to_string(),
+            None,
+            Some("0x1111111111111111111111111111111111111111".to_string()),
+            Some("0x52908400098527886e0f7030069857d2e4169ee7".to_string()),
+            Some("0x52908400098527886E0F7030069857D2E4169EE7".to_string()),
+            Some(3),
+        );
 
         let (funder, sig_type) = api.resolve_clob_auth_config().expect("auth config");
         assert_eq!(
-            funder.expect("funder"),
-            AlloyAddress::from_str("0x3333333333333333333333333333333333333333").expect("address")
+            funder.expect("funder").to_checksum(None),
+            "0x52908400098527886E0F7030069857D2E4169EE7"
         );
         assert_eq!(
             sig_type.expect("signature type") as u8,
             SignatureType::Poly1271 as u8
         );
-        assert!(api.resolve_relayer_wallet_mode().is_err());
+        assert_eq!(
+            api.resolve_relayer_wallet_mode()
+                .expect("deposit wallet relayer mode"),
+            "WALLET"
+        );
     }
 
     #[test]
@@ -9660,6 +10543,497 @@ mod tests {
 
         assert!(api.resolve_clob_auth_config().is_err());
         assert!(api.resolve_relayer_wallet_mode().is_err());
+    }
+
+    #[test]
+    fn wallet_addresses_validate_mixed_case_and_normalize_to_eip55() {
+        // EIP-55 test vectors: all-lowercase and all-uppercase inputs normalize to the checksum.
+        for (raw, checksummed) in [
+            (
+                "0xde709f2102306220921060314715629080e2fb77",
+                "0xde709f2102306220921060314715629080e2fb77",
+            ),
+            (
+                "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed",
+                "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+            ),
+            (
+                "  0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed  ",
+                "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+            ),
+            (
+                "5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+                "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+            ),
+            (
+                "0x5AAEB6053F3E94C9B9A09F33669435E7EF1BEAED",
+                "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+            ),
+            (
+                "0xFB6916095CA1DF60BB79CE92CE3EA74C37C5D359",
+                "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+            ),
+        ] {
+            let api = PolymarketApi::new(
+                "https://gamma-api.polymarket.com".to_string(),
+                "https://clob.polymarket.com".to_string(),
+                None,
+                None,
+                Some(raw.to_string()),
+                None,
+                Some(3),
+            );
+            let (funder, _) = api.resolve_clob_auth_config().expect("valid address");
+            assert_eq!(funder.expect("funder").to_checksum(None), checksummed);
+        }
+
+        let bad = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAec";
+        for raw in [bad, &bad[2..]] {
+            let error = PolymarketApi::parse_configured_wallet_address(raw, "wallet").unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "wallet checksum does not match (check it for a typo)"
+            );
+        }
+
+        // Proxy/Safe addresses also accept lowercase input.
+        let proxy = PolymarketApi::new(
+            "https://gamma-api.polymarket.com".to_string(),
+            "https://clob.polymarket.com".to_string(),
+            None,
+            Some("0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed".to_string()),
+            None,
+            None,
+            Some(2),
+        );
+        let (funder, sig_type) = proxy.resolve_clob_auth_config().expect("safe config");
+        assert_eq!(
+            funder.expect("safe funder").to_checksum(None),
+            "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+        );
+        assert_eq!(
+            sig_type.expect("sig") as u8,
+            SignatureType::GnosisSafe as u8
+        );
+    }
+
+    #[test]
+    fn wallet_type_labels_cover_all_signature_types() {
+        let api = |proxy: Option<&str>, sig: Option<u8>| {
+            PolymarketApi::new(
+                "https://gamma-api.polymarket.com".to_string(),
+                "https://clob.polymarket.com".to_string(),
+                None,
+                proxy.map(str::to_string),
+                None,
+                None,
+                sig,
+            )
+        };
+        let proxy = Some("0x1111111111111111111111111111111111111111");
+        assert_eq!(api(None, Some(0)).wallet_type_label(), "eoa");
+        assert_eq!(api(proxy, Some(1)).wallet_type_label(), "proxy");
+        assert_eq!(api(proxy, Some(2)).wallet_type_label(), "safe");
+        assert_eq!(api(None, Some(3)).wallet_type_label(), "deposit");
+        assert_eq!(api(None, Some(9)).wallet_type_label(), "unknown");
+        // Unset keeps the 2.6.3 default.
+        assert_eq!(api(proxy, None).wallet_type_label(), "proxy");
+        assert_eq!(api(None, None).wallet_type_label(), "eoa");
+    }
+
+    #[test]
+    fn wallet_identity_never_echoes_the_private_key() {
+        let bad_key = "0xnot-a-valid-private-key-value-0123456789";
+        let api = PolymarketApi::new(
+            "https://gamma-api.polymarket.com".to_string(),
+            "https://clob.polymarket.com".to_string(),
+            Some(bad_key.to_string()),
+            None,
+            None,
+            None,
+            Some(0),
+        );
+        let error = api.trading_wallet_addresses().expect_err("invalid key");
+        assert!(!format!("{error:#}").contains("not-a-valid"));
+
+        // Public synthetic test key (anvil account 0), never a credential.
+        let api = PolymarketApi::new(
+            "https://gamma-api.polymarket.com".to_string(),
+            "https://clob.polymarket.com".to_string(),
+            Some("0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80".to_string()),
+            None,
+            Some("0x52908400098527886e0f7030069857d2e4169ee7".to_string()),
+            None,
+            Some(3),
+        );
+        let (signer, funder) = api.trading_wallet_addresses().expect("identity");
+        assert_eq!(signer, "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
+        assert_eq!(funder, "0x52908400098527886E0F7030069857D2E4169EE7");
+    }
+
+    fn documented_approval_calls() -> Vec<(AlloyAddress, AlloyAddress, bool)> {
+        let address = |raw: &str| AlloyAddress::from_str(raw).expect("address");
+        let pusd = address("0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB");
+        let ctf = address("0x4D97DCd97eC945f40cF65F87097ACe5EA0476045");
+        let position_manager = address("0x006F54F7f9A22e0000CC2AB60031000000ae9fEF");
+        let v3 = address("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa");
+        let exchange = address("0xE111180000d2663C0091e4f400237545B87B996B");
+        let neg_exchange = address("0xe2222d279d744050d28e00520010520000310F59");
+        let adapter = address("0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296");
+        let collateral_adapter = address("0xadA2005600Dec949baf300f4C6120000bDB6eAab");
+        let standard_adapter = address("0xAdA100Db00Ca00073811820692005400218FcE1f");
+        let auto_redeemer = address("0xa1200000d0002264C9a1698e001292D00E1b00af");
+        vec![
+            (pusd, v3, false),
+            (pusd, exchange, false),
+            (pusd, neg_exchange, false),
+            (pusd, adapter, false),
+            (pusd, collateral_adapter, false),
+            (position_manager, v3, true),
+            (ctf, exchange, true),
+            (ctf, neg_exchange, true),
+            (ctf, adapter, true),
+            (ctf, collateral_adapter, true),
+            (position_manager, auto_redeemer, true),
+            (ctf, auto_redeemer, true),
+            (ctf, standard_adapter, true),
+        ]
+    }
+
+    fn approval_status_with(approved: bool) -> WalletApprovalStatus {
+        let requirements =
+            PolymarketApi::wallet_setup_approval_requirements().expect("requirements");
+        let reads: Vec<Vec<bool>> = requirements
+            .iter()
+            .map(|r| vec![approved; r.spenders.len()])
+            .collect();
+        PolymarketApi::wallet_approval_status_from_reads(
+            "0x1111111111111111111111111111111111111111".to_string(),
+            &requirements,
+            &reads,
+        )
+    }
+
+    #[test]
+    fn wallet_setup_approvals_cover_v2_exchange_position_manager_and_both_adapters() {
+        let requirements =
+            PolymarketApi::wallet_setup_approval_requirements().expect("requirements");
+        let names: Vec<&str> = requirements.iter().map(|r| r.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "pUSD allowance: Polymarket V2 Exchange",
+                "pUSD allowance: CTF Exchange",
+                "pUSD allowance: Neg Risk CTF Exchange",
+                "pUSD allowance: Neg Risk Adapter",
+                "PositionManager approval: Polymarket V2 Exchange",
+                "Conditional Tokens approval: CTF Exchange",
+                "Conditional Tokens approval: Neg Risk CTF Exchange",
+                "Conditional Tokens approval: Neg Risk Adapter",
+                "PositionManager approval: AutoRedeemer",
+                "Conditional Tokens approval: AutoRedeemer",
+                "Conditional Tokens approval: CtfCollateralAdapter",
+            ]
+        );
+        // Both adapters are required (wallets set up on polymarket.com hold both).
+        let adapter_spenders: Vec<&str> = requirements[3].spenders.iter().map(|s| s.0).collect();
+        assert_eq!(
+            adapter_spenders,
+            vec!["Neg Risk Adapter", "NegRiskCtfCollateralAdapter"]
+        );
+        assert_eq!(requirements[7].spenders, requirements[3].spenders);
+
+        // Everything missing: exactly the documented calls, in order, and nothing else.
+        let status = approval_status_with(false);
+        assert_eq!(status.missing, names);
+        let calls: Vec<(AlloyAddress, AlloyAddress, bool)> = status
+            .missing_calls
+            .iter()
+            .map(|c| (c.token, c.spender, c.operator_approval))
+            .collect();
+        assert_eq!(calls, documented_approval_calls());
+        assert_eq!(
+            status.missing_calls[4].contract_label(),
+            "pUSD -> NegRiskCtfCollateralAdapter"
+        );
+        assert_eq!(
+            status.missing_calls[5].contract_label(),
+            "PositionManager -> Polymarket V2 Exchange"
+        );
+        assert!(!status.complete());
+        assert!(approval_status_with(true).complete());
+    }
+
+    #[test]
+    fn wallet_approval_route_and_set_per_wallet_type() {
+        let proxy = Some("0x1111111111111111111111111111111111111111".to_string());
+        let deposit = Some("0x2222222222222222222222222222222222222222".to_string());
+        let cases = [
+            (Some(0), None, None, "eoa", WalletApprovalRoute::DirectEoa),
+            (
+                Some(1),
+                proxy.clone(),
+                None,
+                "proxy",
+                WalletApprovalRoute::RelayerProxy,
+            ),
+            (
+                Some(2),
+                proxy.clone(),
+                None,
+                "safe",
+                WalletApprovalRoute::RelayerSafe,
+            ),
+            // The desktop also mirrors the deposit wallet into POLY_PROXY_WALLET_ADDRESS.
+            (
+                Some(3),
+                deposit.clone(),
+                deposit.clone(),
+                "deposit",
+                WalletApprovalRoute::RelayerWalletBatch,
+            ),
+            (
+                Some(3),
+                None,
+                deposit.clone(),
+                "deposit",
+                WalletApprovalRoute::RelayerWalletBatch,
+            ),
+            (
+                None,
+                proxy.clone(),
+                None,
+                "proxy",
+                WalletApprovalRoute::RelayerProxy,
+            ),
+            (None, None, None, "eoa", WalletApprovalRoute::DirectEoa),
+        ];
+        let missing = approval_status_with(false);
+        for (sig, proxy_wallet, deposit_wallet, label, route) in cases {
+            let api = PolymarketApi::new(
+                "https://gamma-api.polymarket.com".to_string(),
+                "https://clob.polymarket.com".to_string(),
+                None,
+                proxy_wallet,
+                deposit_wallet,
+                None,
+                sig,
+            );
+            assert_eq!(api.wallet_type_label(), label, "{sig:?}");
+            assert_eq!(WalletApprovalRoute::for_wallet_type(label), Some(route));
+            assert_eq!(
+                api.sends_wallet_actions_via_relayer(),
+                route != WalletApprovalRoute::DirectEoa,
+                "{sig:?}"
+            );
+            // Same documented set for every wallet type.
+            match PolymarketApi::plan_wallet_setup(&missing, label, true, true) {
+                WalletSetupPlan::Send {
+                    route: planned,
+                    calls,
+                } => {
+                    assert_eq!(planned, route);
+                    assert_eq!(calls, missing.missing_calls);
+                }
+                other => panic!("{label}: expected Send, got {other:?}"),
+            }
+            // Without a relayer key only the EOA can still send.
+            let no_key = PolymarketApi::plan_wallet_setup(&missing, label, false, true);
+            if route.needs_relayer_key() {
+                assert_eq!(no_key, WalletSetupPlan::MissingRelayerKey, "{label}");
+            } else {
+                assert!(matches!(no_key, WalletSetupPlan::Send { .. }), "{label}");
+            }
+        }
+        assert_eq!(
+            PolymarketApi::plan_wallet_setup(&missing, "unknown", true, true),
+            WalletSetupPlan::Unsupported
+        );
+    }
+
+    #[test]
+    fn wallet_approval_calldata_matches_abi_encoding_for_every_documented_call() {
+        let status = approval_status_with(false);
+        assert_eq!(status.missing_calls.len(), 13);
+        for call in &status.missing_calls {
+            let expected = if call.operator_approval {
+                IERC1155::setApprovalForAllCall {
+                    operator: call.spender,
+                    approved: true,
+                }
+                .abi_encode()
+            } else {
+                IERC20::approveCall {
+                    spender: call.spender,
+                    value: U256::MAX,
+                }
+                .abi_encode()
+            };
+            let data = call.call_data();
+            assert_eq!(
+                data,
+                format!("0x{}", hex::encode(&expected)),
+                "{}",
+                call.contract_label()
+            );
+            let selector = if call.operator_approval {
+                "0xa22cb465"
+            } else {
+                "0x095ea7b3"
+            };
+            assert!(data.starts_with(selector), "{}", call.contract_label());
+            assert_eq!(data.len(), 2 + 8 + 128);
+        }
+        // Fixed vectors: pUSD approve(Exchange V3, max) and PositionManager
+        // setApprovalForAll(Exchange V3, true).
+        assert_eq!(
+            status.missing_calls[0].call_data(),
+            "0x095ea7b3000000000000000000000000e3333700ca9d93003f00f0f71f8515005f6c00aaffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        );
+        assert_eq!(
+            status.missing_calls[5].call_data(),
+            "0xa22cb465000000000000000000000000e3333700ca9d93003f00f0f71f8515005f6c00aa0000000000000000000000000000000000000000000000000000000000000001"
+        );
+    }
+
+    #[test]
+    fn wallet_setup_sends_nothing_when_every_approval_is_present() {
+        let complete = approval_status_with(true);
+        assert!(complete.missing.is_empty());
+        assert!(complete.missing_calls.is_empty());
+        for label in ["eoa", "proxy", "safe", "deposit", "unknown"] {
+            for relayer_key in [true, false] {
+                for auto_approve in [true, false] {
+                    assert_eq!(
+                        PolymarketApi::plan_wallet_setup(
+                            &complete,
+                            label,
+                            relayer_key,
+                            auto_approve
+                        ),
+                        WalletSetupPlan::Complete
+                    );
+                }
+            }
+        }
+
+        // Only what is missing is sent: here the collateral adapter outcome-token approval.
+        let requirements =
+            PolymarketApi::wallet_setup_approval_requirements().expect("requirements");
+        let mut reads: Vec<Vec<bool>> = requirements
+            .iter()
+            .map(|r| vec![true; r.spenders.len()])
+            .collect();
+        reads[7][1] = false;
+        let partial = PolymarketApi::wallet_approval_status_from_reads(
+            "0x1111111111111111111111111111111111111111".to_string(),
+            &requirements,
+            &reads,
+        );
+        assert_eq!(
+            partial.missing,
+            vec!["Conditional Tokens approval: Neg Risk Adapter".to_string()]
+        );
+        assert_eq!(partial.missing_calls.len(), 1);
+        assert_eq!(
+            partial.missing_calls[0].contract_label(),
+            "Conditional Tokens -> NegRiskCtfCollateralAdapter"
+        );
+        match PolymarketApi::plan_wallet_setup(&partial, "deposit", true, true) {
+            WalletSetupPlan::Send { calls, .. } => assert_eq!(calls, partial.missing_calls),
+            other => panic!("expected Send, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wallet_setup_auto_approve_off_only_reports() {
+        let missing = approval_status_with(false);
+        for label in ["eoa", "proxy", "safe", "deposit"] {
+            assert_eq!(
+                PolymarketApi::plan_wallet_setup(&missing, label, true, false),
+                WalletSetupPlan::CheckOnly
+            );
+        }
+        // EVPOLY_AUTO_APPROVE defaults to on; "false" turns it off. No other test reads it.
+        let previous = std::env::var("EVPOLY_AUTO_APPROVE").ok();
+        std::env::remove_var("EVPOLY_AUTO_APPROVE");
+        assert!(PolymarketApi::auto_approve_enabled());
+        std::env::set_var("EVPOLY_AUTO_APPROVE", "false");
+        assert!(!PolymarketApi::auto_approve_enabled());
+        std::env::set_var("EVPOLY_AUTO_APPROVE", "true");
+        assert!(PolymarketApi::auto_approve_enabled());
+        match previous {
+            Some(value) => std::env::set_var("EVPOLY_AUTO_APPROVE", value),
+            None => std::env::remove_var("EVPOLY_AUTO_APPROVE"),
+        }
+    }
+
+    #[test]
+    fn deposit_wallet_approvals_go_in_one_wallet_batch() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            // Public Hardhat test key #0, never a funded wallet.
+            let signer = PrivateKeySigner::from_str(
+                "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            )
+            .expect("signer");
+            let wallet =
+                PolymarketApi::parse_hex_address("0x2222222222222222222222222222222222222222")
+                    .expect("wallet");
+            let missing = approval_status_with(false);
+            let batch: Vec<(AlloyAddress, String)> = missing
+                .missing_calls
+                .iter()
+                .map(|call| (call.token, call.call_data()))
+                .collect();
+            let body = PolymarketApi::deposit_wallet_relayer_request_body(
+                &signer,
+                wallet,
+                "7",
+                1_800_000_000,
+                batch,
+                "Set 13 missing trading approval(s)",
+            )
+            .await
+            .expect("batch");
+            assert_eq!(body["type"], "WALLET");
+            let calls = body["depositWalletParams"]["calls"]
+                .as_array()
+                .expect("calls");
+            assert_eq!(calls.len(), 13);
+            for (sent, call) in calls.iter().zip(&missing.missing_calls) {
+                assert_eq!(sent["target"], format!("{:#x}", call.token));
+                assert_eq!(sent["value"], "0");
+                assert_eq!(sent["data"], call.call_data());
+            }
+        });
+    }
+
+    #[test]
+    fn eoa_approval_gas_check_needs_the_full_max_fee() {
+        let gwei = 1_000_000_000u128;
+        // 535,137 gas: eth_estimateGas sum for the original ten approvals on Polygon, 1 Dec 2026.
+        let needed = U256::from(535_137u64) * U256::from(300 * gwei);
+        assert_eq!(
+            PolymarketApi::eoa_approval_gas_shortfall(
+                needed - U256::from(1u8),
+                535_137,
+                300 * gwei
+            ),
+            Some(needed)
+        );
+        assert_eq!(
+            PolymarketApi::eoa_approval_gas_shortfall(needed, 535_137, 300 * gwei),
+            None
+        );
+        assert_eq!(
+            PolymarketApi::eoa_approval_gas_shortfall(U256::ZERO, 535_137, 300 * gwei),
+            Some(needed)
+        );
+        assert_eq!(
+            PolymarketApi::format_pol_wei(U256::from(160_541_100_000_000_000u128)),
+            "0.160541"
+        );
     }
 
     #[test]
@@ -9845,7 +11219,7 @@ mod tests {
             ));
             *api.usdc_balance_allowance_retry_after_ms.lock().await = now_ms.saturating_add(30_000);
 
-            api.ensure_buy_collateral_ready(Decimal::from(50u64), "GTD BUY order")
+            api.ensure_buy_collateral_ready(Decimal::from(50u64), "GTD BUY order", ctf_token())
                 .await
                 .expect("sufficient fallback collateral");
         });
@@ -9865,7 +11239,7 @@ mod tests {
             *api.usdc_balance_allowance_retry_after_ms.lock().await = now_ms.saturating_add(30_000);
 
             let err = api
-                .ensure_buy_collateral_ready(Decimal::from(10u64), "GTD BUY order")
+                .ensure_buy_collateral_ready(Decimal::from(10u64), "GTD BUY order", ctf_token())
                 .await
                 .expect_err("insufficient fallback balance");
 
@@ -9887,13 +11261,67 @@ mod tests {
             *api.usdc_balance_allowance_retry_after_ms.lock().await = now_ms.saturating_add(30_000);
 
             let err = api
-                .ensure_buy_collateral_ready(Decimal::from(10u64), "GTD BUY order")
+                .ensure_buy_collateral_ready(Decimal::from(10u64), "GTD BUY order", ctf_token())
                 .await
                 .expect_err("insufficient fallback allowance");
 
             assert!(err
                 .to_string()
                 .contains("Failed to sync pUSD collateral allowance before retry"));
+        });
+    }
+
+    /// A CTF token ID (bit 40 set): not a Protocol V2 position ID.
+    fn ctf_token() -> U256 {
+        U256::from(1_099_511_628_775_u64)
+    }
+
+    #[test]
+    fn v2_buy_collateral_uses_the_exchange_v3_allowance() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let v2_position = U256::from(999_u64);
+            let api = deposit_wallet_test_api();
+            let now_ms = Utc::now().timestamp_millis();
+            let seed = |v3: Option<u64>| {
+                let api = &api;
+                async move {
+                    *api.cached_usdc_balance_allowance.lock().await = Some((
+                        Decimal::from(100_000_000u64),
+                        Decimal::from(100_000_000u64),
+                        now_ms.saturating_sub(USDC_BALANCE_CACHE_HIT_TTL_MS + 1),
+                    ));
+                    *api.cached_usdc_exchange_v3_allowance.lock().await = v3.map(Decimal::from);
+                    *api.usdc_balance_allowance_retry_after_ms.lock().await =
+                        now_ms.saturating_add(30_000);
+                }
+            };
+
+            // Exchange V3 allowance reported as zero: a V2 BUY is not ready, a CTF BUY is.
+            seed(Some(0)).await;
+            let err = api
+                .ensure_buy_collateral_ready(Decimal::from(10u64), "GTD BUY order", v2_position)
+                .await
+                .expect_err("missing Exchange V3 allowance");
+            assert!(err
+                .to_string()
+                .contains("Failed to sync pUSD collateral allowance before retry"));
+            seed(Some(0)).await;
+            api.ensure_buy_collateral_ready(Decimal::from(10u64), "GTD BUY order", ctf_token())
+                .await
+                .expect("CTF BUY uses the CTF exchange allowance");
+
+            // Exchange V3 allowance present.
+            seed(Some(100_000_000)).await;
+            api.ensure_buy_collateral_ready(Decimal::from(10u64), "GTD BUY order", v2_position)
+                .await
+                .expect("Exchange V3 allowance covers the V2 BUY");
+
+            // No Exchange V3 entry in the CLOB response: the reported allowance applies.
+            seed(None).await;
+            api.ensure_buy_collateral_ready(Decimal::from(10u64), "GTD BUY order", v2_position)
+                .await
+                .expect("fallback to the reported allowance");
         });
     }
 
@@ -9996,175 +11424,6 @@ mod tests {
     }
 
     #[test]
-    fn endgame_fak_uses_share_market_builder_only_for_endgame_buy_lane() {
-        assert!(PolymarketApi::should_use_endgame_share_market_builder(
-            OrderSubmitLane::Endgame,
-            &OrderType::FAK,
-            &Side::Buy,
-        ));
-        assert!(PolymarketApi::should_use_endgame_share_market_builder(
-            OrderSubmitLane::Endgame,
-            &OrderType::FOK,
-            &Side::Buy,
-        ));
-        assert!(!PolymarketApi::should_use_endgame_share_market_builder(
-            OrderSubmitLane::Default,
-            &OrderType::FAK,
-            &Side::Buy,
-        ));
-        assert!(!PolymarketApi::should_use_endgame_share_market_builder(
-            OrderSubmitLane::Endgame,
-            &OrderType::GTC,
-            &Side::Buy,
-        ));
-        assert!(!PolymarketApi::should_use_endgame_share_market_builder(
-            OrderSubmitLane::Endgame,
-            &OrderType::FAK,
-            &Side::Sell,
-        ));
-    }
-
-    #[test]
-    fn endgame_share_market_buy_size_does_not_expand_at_low_price() {
-        let size = Decimal::from_str("50").expect("size");
-        let high_price = Decimal::from_str("0.99").expect("high price");
-        let low_price = Decimal::from_str("0.01").expect("low price");
-
-        let high_price_size = PolymarketApi::quantize_buy_size_for_immediate_tif(size, high_price);
-        let low_price_size = PolymarketApi::quantize_buy_size_for_immediate_tif(size, low_price);
-
-        assert_eq!(high_price_size, size);
-        assert_eq!(low_price_size, size);
-        assert_eq!(
-            (high_price_size * high_price)
-                .round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero),
-            Decimal::from_str("49.50").expect("maker high")
-        );
-        assert_eq!(
-            (low_price_size * low_price)
-                .round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero),
-            Decimal::from_str("0.50").expect("maker low")
-        );
-    }
-
-    #[test]
-    fn endgame_share_market_formula_keeps_taker_as_requested_shares() {
-        let size = Decimal::from_str("50").expect("size");
-        let low_price = Decimal::from_str("0.01").expect("price");
-        let maker_usdc = (size * low_price).trunc_with_scale(4);
-        let taker_shares = size;
-
-        assert_eq!(taker_shares, Decimal::from_str("50").expect("taker shares"));
-        assert_eq!(maker_usdc, Decimal::from_str("0.50").expect("maker usdc"));
-        assert!(PolymarketApi::should_use_endgame_share_market_builder(
-            OrderSubmitLane::Endgame,
-            &OrderType::FAK,
-            &Side::Buy,
-        ));
-    }
-
-    #[test]
-    fn default_fak_buy_keeps_market_order_semantics() {
-        let requested_shares = Decimal::from_str("50").expect("size");
-        let limit_price = Decimal::from_str("0.99").expect("price");
-        let requested_usdc_notional = (requested_shares * limit_price)
-            .round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
-
-        assert_eq!(
-            requested_usdc_notional,
-            Decimal::from_str("49.50").expect("usdc")
-        );
-        assert!(!PolymarketApi::should_use_endgame_share_market_builder(
-            OrderSubmitLane::Default,
-            &OrderType::FAK,
-            &Side::Buy,
-        ));
-    }
-
-    #[test]
-    fn endgame_share_market_buy_quantizes_without_usdc_reinterpreting_size() {
-        let price = Decimal::from_str("0.99").expect("price");
-        let size = Decimal::from_str("73.88").expect("size");
-        let adjusted = PolymarketApi::quantize_buy_size_for_immediate_tif(size, price);
-
-        assert_eq!(adjusted, Decimal::from_str("73").expect("adjusted"));
-        assert!(PolymarketApi::immediate_buy_amounts_within_precision(
-            adjusted, price
-        ));
-        assert!(!PolymarketApi::immediate_buy_amounts_within_precision(
-            size, price
-        ));
-    }
-
-    #[test]
-    fn endgame_lane_signs_fak_buy_as_share_sized_market_order() {
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        rt.block_on(async {
-            let token_id = U256::from(123_456_u64);
-            let (clob_host, endgame_share_server) =
-                start_clob_endgame_share_market_test_server(token_id);
-            let signer = PrivateKeySigner::from_str(
-                "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-            )
-            .expect("test signer")
-            .with_chain_id(Some(POLYGON));
-            let client = ClobClient::new(clob_host.as_str(), ClobConfig::default())
-                .expect("client")
-                .authentication_builder(&signer)
-                .credentials(Credentials::new(Uuid::nil(), String::new(), String::new()))
-                .authenticate()
-                .await
-                .expect("authenticate");
-            client.set_tick_size(
-                token_id,
-                polymarket_client_sdk_v2::clob::types::TickSize::Hundredth,
-            );
-            let handle = ClobClientHandle { client, signer };
-            let api = PolymarketApi::new(
-                "https://gamma-api.polymarket.com".to_string(),
-                clob_host,
-                None,
-                None,
-                None,
-                None,
-                Some(0),
-            );
-            api.prewarmed_order_metadata
-                .lock()
-                .await
-                .insert(token_id.to_string());
-            let order = OrderRequest {
-                token_id: token_id.to_string(),
-                side: "BUY".to_string(),
-                size: "68".to_string(),
-                price: "0.99".to_string(),
-                order_type: "FAK".to_string(),
-                expiration_ts: None,
-                post_only: None,
-            };
-
-            let prepared = api
-                .build_and_sign_order_with_handle(
-                    &handle,
-                    &order,
-                    PlaceOrderMetadataPolicy::cached_only().skip_buy_collateral_preflight(),
-                    OrderSubmitLane::Endgame,
-                )
-                .await
-                .expect("build signed order");
-            endgame_share_server.join().expect("endgame share server");
-
-            let signed = prepared.signed_order.v2();
-            assert_eq!(prepared.size, "68");
-            assert_eq!(prepared.effective_order_type, "FAK");
-            assert_eq!(prepared.signed_order.order_type, OrderType::FAK);
-            assert_eq!(signed.order.side, Side::Buy as u8);
-            assert_eq!(signed.order.makerAmount, U256::from(60_520_000_u64));
-            assert_eq!(signed.order.takerAmount, U256::from(68_000_000_u64));
-        });
-    }
-
-    #[test]
     fn proxy_signature_matches_builder_relayer_reference_vector() {
         // Reference vector from polymarket/builder-relayer-client tests/signatures/index.test.ts.
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -10230,29 +11489,703 @@ mod tests {
         AlloyAddress::from_slice(&bytes[16..36])
     }
 
+    const TEST_V1_CONDITION: &str =
+        "0x1111111111111111111111111111111111111111111111111111111111111111";
+    // Public Polymarket market ids (Gamma, 1 Dec 2026): sol-updown-5m-1796102100 is a
+    // Protocol V2 market, btc-updown-5m-1796102100 a CTF (V1) market.
+    const TEST_V2_CONDITION: &str =
+        "0x01e0a55a7e41ee62dd03d5eb525fb7510c000000000000000000000000000000";
+    const TEST_V2_TOKEN: &str =
+        "849227818932516235906941496908350301489109505080876335412512962145935163392";
+    const TEST_V1_TOKEN: &str =
+        "96682013746943543963735332907329120752604500149967914698602461306063266243755";
+
     #[test]
-    fn redeem_positions_uses_pusd_collateral() {
-        let call_data = PolymarketApi::encode_redeem_positions_call_data(
-            "0x1111111111111111111111111111111111111111111111111111111111111111",
-        )
-        .expect("redeem calldata");
+    fn v1_redeem_routes_to_the_selected_collateral_adapter_with_pusd() {
+        let (target, call_data) =
+            PolymarketApi::redeem_call(TEST_V1_CONDITION, false).expect("standard redeem");
+        assert_eq!(
+            format!("{:#x}", target),
+            "0xada100db00ca00073811820692005400218fce1f"
+        );
+        assert!(call_data.starts_with("0x01b7037c"));
         assert_eq!(
             first_call_address_arg(call_data.as_str()),
-            PolymarketApi::current_collateral_token_address().expect("pUSD address")
+            PolymarketApi::current_collateral_token_address().expect("pUSD")
+        );
+
+        let (target, call_data) =
+            PolymarketApi::redeem_call(TEST_V1_CONDITION, true).expect("neg-risk redeem");
+        assert_eq!(
+            format!("{:#x}", target),
+            "0xada2005600dec949baf300f4c6120000bdb6eaab"
+        );
+        assert!(call_data.starts_with("0x01b7037c"));
+        assert_eq!(
+            first_call_address_arg(call_data.as_str()),
+            PolymarketApi::current_collateral_token_address().expect("pUSD")
         );
     }
 
     #[test]
-    fn merge_positions_uses_pusd_collateral() {
-        let call_data = PolymarketApi::encode_merge_positions_call_data(
-            "0x1111111111111111111111111111111111111111111111111111111111111111",
-            1.0,
-        )
-        .expect("merge calldata");
+    fn v1_merge_routes_to_the_selected_collateral_adapter_with_pusd() {
+        let (target, call_data) =
+            PolymarketApi::merge_call(TEST_V1_CONDITION, 1.0, false).expect("standard merge");
+        assert_eq!(
+            format!("{:#x}", target),
+            "0xada100db00ca00073811820692005400218fce1f"
+        );
+        assert!(call_data.starts_with("0x9e7212ad"));
         assert_eq!(
             first_call_address_arg(call_data.as_str()),
-            PolymarketApi::current_collateral_token_address().expect("pUSD address")
+            PolymarketApi::current_collateral_token_address().expect("pUSD")
         );
+
+        let (target, call_data) =
+            PolymarketApi::merge_call(TEST_V1_CONDITION, 1.0, true).expect("neg-risk merge");
+        assert_eq!(
+            format!("{:#x}", target),
+            "0xada2005600dec949baf300f4c6120000bdb6eaab"
+        );
+        assert!(call_data.starts_with("0x9e7212ad"));
+        assert_eq!(
+            first_call_address_arg(call_data.as_str()),
+            PolymarketApi::current_collateral_token_address().expect("pUSD")
+        );
+    }
+
+    #[test]
+    fn ctf_calls_refuse_v2_condition_ids() {
+        for neg_risk in [false, true] {
+            let err = PolymarketApi::redeem_call(TEST_V2_CONDITION, neg_risk)
+                .expect_err("V2 redeem must be refused");
+            assert!(err.to_string().contains("refusing to encode Polymarket V2"));
+            let err = PolymarketApi::merge_call(TEST_V2_CONDITION, 1.0, neg_risk)
+                .expect_err("V2 merge must be refused");
+            assert!(err.to_string().contains("refusing to encode Polymarket V2"));
+        }
+    }
+
+    #[test]
+    fn v2_position_ids_are_left_to_polymarket_auto_redemption() {
+        assert!(PolymarketApi::is_v2_position_token_id(TEST_V2_TOKEN));
+        assert!(PolymarketApi::is_v2_position_token_id(
+            "849227818932516235906941496908350301489109505080876335412512962145935163393"
+        ));
+        assert!(!PolymarketApi::is_v2_position_token_id(TEST_V1_TOKEN));
+        // Small fixture ids have the reserved bits clear but no module byte.
+        assert!(!PolymarketApi::is_v2_position_token_id("1234"));
+        assert!(!PolymarketApi::is_v2_position_token_id("0"));
+        assert!(!PolymarketApi::is_v2_position_token_id(""));
+        assert!(!PolymarketApi::is_v2_position_token_id("not-a-number"));
+
+        assert!(PolymarketApi::skip_v2_redeem_target(TEST_V2_CONDITION, &[]));
+        assert!(PolymarketApi::skip_v2_redeem_target(
+            TEST_V1_CONDITION,
+            &[TEST_V1_TOKEN, TEST_V2_TOKEN]
+        ));
+        assert!(!PolymarketApi::skip_v2_redeem_target(
+            TEST_V1_CONDITION,
+            &[TEST_V1_TOKEN]
+        ));
+        assert!(!PolymarketApi::skip_v2_redeem_target("", &[]));
+
+        let rows = vec![
+            WalletRedeemablePosition {
+                condition_id: TEST_V1_CONDITION.to_string(),
+                token_id: TEST_V1_TOKEN.to_string(),
+                shares: 5.0,
+            },
+            WalletRedeemablePosition {
+                condition_id: TEST_V2_CONDITION.to_string(),
+                token_id: TEST_V2_TOKEN.to_string(),
+                shares: 5.0,
+            },
+        ];
+        let skipped = PolymarketApi::v2_redeem_conditions(&rows);
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped.contains(TEST_V2_CONDITION));
+    }
+
+    #[test]
+    fn onramp_wrap_accepts_only_usdce() {
+        let wallet = PolymarketApi::parse_hex_address("0x2222222222222222222222222222222222222222")
+            .expect("wallet");
+        let native_usdc =
+            PolymarketApi::parse_hex_address("0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359")
+                .expect("native USDC");
+        let err = PolymarketApi::encode_collateral_onramp_wrap_call_data(
+            native_usdc,
+            wallet,
+            U256::from(1_000_000u64),
+        )
+        .expect_err("native USDC must be refused");
+        assert!(err.to_string().contains("only USDC.e"));
+    }
+
+    #[test]
+    fn deposit_wallet_batch_matches_typed_data_vector() {
+        // Expected hashes and signature computed offline with Foundry cast for this WALLET batch.
+        // Key: the public Hardhat test key #0, never a funded wallet.
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let signer = PrivateKeySigner::from_str(
+                "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            )
+            .expect("signer");
+            let wallet =
+                PolymarketApi::parse_hex_address("0x2222222222222222222222222222222222222222")
+                    .expect("wallet");
+            let (adapter, redeem) =
+                PolymarketApi::redeem_call(TEST_V1_CONDITION, false).expect("redeem call");
+            assert_eq!(
+                redeem,
+                "0x01b7037c000000000000000000000000c011a7e12a19f7b1f670d46f03b03f3342e82dfb000000000000000000000000000000000000000000000000000000000000000011111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000080000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002"
+            );
+            let onramp =
+                PolymarketApi::parse_hex_address("0x93070a847efEf7F70739046A929D47a521F5B8ee")
+                    .expect("onramp");
+            let wrap = PolymarketApi::encode_collateral_onramp_wrap_call_data(
+                PolymarketApi::current_usdce_collateral_address().expect("USDC.e"),
+                wallet,
+                U256::from(1_000_000u64),
+            )
+            .expect("wrap call");
+            assert_eq!(
+                wrap,
+                "0x623556380000000000000000000000002791bca1f2de4661ed88a30c99a7a9449aa84174000000000000000000000000222222222222222222222222222222222222222200000000000000000000000000000000000000000000000000000000000f4240"
+            );
+
+            assert_eq!(
+                format!(
+                    "{:#x}",
+                    PolymarketApi::deposit_wallet_domain_separator(POLYGON, wallet)
+                ),
+                "0xf65e014f4d34237479a2e46373752b9534cc805e87d2f468a1a51c1d5174c174"
+            );
+            let calls = vec![(adapter, redeem.clone()), (onramp, wrap.clone())];
+            let struct_hash = PolymarketApi::deposit_wallet_batch_struct_hash(
+                wallet,
+                U256::from(7u64),
+                U256::from(1_796_102_400u64),
+                &calls,
+            )
+            .expect("batch struct hash");
+            assert_eq!(
+                format!(
+                    "{:#x}",
+                    PolymarketApi::deposit_wallet_batch_eip712_hash(POLYGON, wallet, struct_hash)
+                ),
+                "0x3ba8431a012404d8c7ec57566318d0cdc7e5c77fb9715a6f475572325070fecb"
+            );
+            let single = PolymarketApi::deposit_wallet_batch_struct_hash(
+                wallet,
+                U256::ZERO,
+                U256::from(1_796_102_400u64),
+                &calls[..1],
+            )
+            .expect("single-call struct hash");
+            assert_eq!(
+                format!(
+                    "{:#x}",
+                    PolymarketApi::deposit_wallet_batch_eip712_hash(POLYGON, wallet, single)
+                ),
+                "0x05e7dd563bdaa9a4cb13682d0475cad695a247d47a19addb07a6bb49937206ed"
+            );
+
+            let body = PolymarketApi::deposit_wallet_relayer_request_body(
+                &signer,
+                wallet,
+                "7",
+                1_796_102_400,
+                calls,
+                "test batch",
+            )
+            .await
+            .expect("relayer body");
+            assert_eq!(
+                body["signature"].as_str(),
+                Some("0xde19a8d145f67c8a5e143c6605fe519876ad08eee248bee5d1d3812366a0a133749256d2386541ad09b2890703d88947e76de14c6ac2780942290986f59b71631b")
+            );
+            assert_eq!(body["type"].as_str(), Some("WALLET"));
+            assert_eq!(
+                body["from"].as_str(),
+                Some("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266")
+            );
+            assert_eq!(
+                body["to"].as_str(),
+                Some("0x00000000000fb5c9adea0298d729a0cb3823cc07")
+            );
+            assert_eq!(body["nonce"].as_str(), Some("7"));
+            assert_eq!(
+                body["depositWalletParams"]["depositWallet"].as_str(),
+                Some("0x2222222222222222222222222222222222222222")
+            );
+            assert_eq!(
+                body["depositWalletParams"]["deadline"].as_str(),
+                Some("1796102400")
+            );
+            let wallet_calls = body["depositWalletParams"]["calls"]
+                .as_array()
+                .expect("calls");
+            assert_eq!(wallet_calls.len(), 2);
+            assert_eq!(
+                wallet_calls[0]["target"].as_str(),
+                Some("0xada100db00ca00073811820692005400218fce1f")
+            );
+            assert_eq!(wallet_calls[0]["value"].as_str(), Some("0"));
+            assert_eq!(wallet_calls[1]["data"].as_str(), Some(wrap.as_str()));
+            assert_eq!(body["metadata"].as_str(), Some("test batch"));
+        });
+    }
+
+    #[test]
+    fn relayer_wallet_mode_covers_every_signature_type() {
+        let api_with = |signature_type: Option<u8>| {
+            PolymarketApi::new(
+                "https://gamma-api.polymarket.com".to_string(),
+                "https://clob.polymarket.com".to_string(),
+                None,
+                Some("0x1111111111111111111111111111111111111111".to_string()),
+                None,
+                None,
+                signature_type,
+            )
+        };
+        assert_eq!(
+            deposit_wallet_test_api()
+                .resolve_relayer_wallet_mode()
+                .expect("deposit"),
+            "WALLET"
+        );
+        assert_eq!(
+            api_with(Some(2))
+                .resolve_relayer_wallet_mode()
+                .expect("safe"),
+            "SAFE"
+        );
+        assert_eq!(
+            api_with(Some(1))
+                .resolve_relayer_wallet_mode()
+                .expect("proxy"),
+            "PROXY"
+        );
+        assert_eq!(
+            api_with(None)
+                .resolve_relayer_wallet_mode()
+                .expect("legacy"),
+            "PROXY"
+        );
+        assert!(api_with(Some(0)).resolve_relayer_wallet_mode().is_err());
+        // Deposit field and funder alias that disagree are refused, as for CLOB auth.
+        assert!(PolymarketApi::new(
+            "https://gamma-api.polymarket.com".to_string(),
+            "https://clob.polymarket.com".to_string(),
+            None,
+            None,
+            Some("0x2222222222222222222222222222222222222222".to_string()),
+            Some("0x3333333333333333333333333333333333333333".to_string()),
+            Some(3),
+        )
+        .resolve_deposit_wallet_address()
+        .is_err());
+        // The alias alone is accepted.
+        assert_eq!(
+            format!(
+                "{:#x}",
+                PolymarketApi::new(
+                    "https://gamma-api.polymarket.com".to_string(),
+                    "https://clob.polymarket.com".to_string(),
+                    None,
+                    None,
+                    None,
+                    Some("0x3333333333333333333333333333333333333333".to_string()),
+                    Some(3),
+                )
+                .resolve_deposit_wallet_address()
+                .expect("deposit wallet")
+            ),
+            "0x3333333333333333333333333333333333333333"
+        );
+    }
+
+    #[test]
+    fn deposit_wallet_relayer_request_needs_relayer_key_before_any_signing() {
+        if std::env::var("RELAYER_API_KEY").is_ok()
+            || std::env::var("RELAYER_API_KEY_ADDRESS").is_ok()
+        {
+            return; // A developer environment with a real key: nothing to assert.
+        }
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let api = deposit_wallet_test_api();
+            let (target, call) =
+                PolymarketApi::redeem_call(TEST_V1_CONDITION, false).expect("redeem call");
+            let err = api
+                .build_relayer_request_for_calls(vec![(target, call)], "test")
+                .await
+                .expect_err("missing relayer key must fail");
+            assert!(err.to_string().contains("RELAYER_API_KEY"), "{err}");
+        });
+    }
+
+    /// Serves canned HTTP responses in arrival order; each request line must start with the
+    /// given prefix. Returns the raw requests it saw.
+    fn spawn_canned_http_server(
+        routes: Vec<(&'static str, u16, String)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind canned server");
+        let addr = listener.local_addr().expect("canned server addr");
+        listener
+            .set_nonblocking(true)
+            .expect("canned server nonblocking");
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut seen = Vec::new();
+            let mut remaining = routes;
+            while !remaining.is_empty() {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).expect("blocking stream");
+                        let mut request = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            let n = std::io::Read::read(&mut stream, &mut buf)
+                                .expect("read canned request");
+                            if n == 0 {
+                                break;
+                            }
+                            request.extend_from_slice(&buf[..n]);
+                            if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&request).to_string();
+                        let (prefix, status, body) = remaining.remove(0);
+                        assert!(text.starts_with(prefix), "expected {prefix}, got {text}");
+                        let response = format!(
+                            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        std::io::Write::write_all(&mut stream, response.as_bytes())
+                            .expect("write canned response");
+                        seen.push(text);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            panic!(
+                                "canned server timed out with {} routes left",
+                                remaining.len()
+                            );
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => panic!("canned server accept failed: {err}"),
+                }
+            }
+            seen
+        });
+        (format!("http://{}", addr), handle)
+    }
+
+    #[test]
+    fn clob_current_rewards_walks_every_page_until_the_end_cursor() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let row = |cid: &str, rate: f64| {
+                format!(
+                    r#"{{"condition_id":"{cid}","rewards_config":[{{"asset_address":"0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB","rate_per_day":{rate}}}],"rewards_max_spread":4.5,"rewards_min_size":50,"native_daily_rate":{rate},"total_daily_rate":{rate}}}"#
+                )
+            };
+            // Live shape (1 Dec 2026): {data, next_cursor, limit, count}; last page "LTE=".
+            let (base, server) = spawn_canned_http_server(vec![
+                (
+                    "GET /rewards/markets/current?sponsored=false ",
+                    200,
+                    format!(
+                        r#"{{"data":[{},{}],"next_cursor":"NTAw","limit":2,"count":2}}"#,
+                        row("0x01", 15.0),
+                        row("0x02", 5.0)
+                    ),
+                ),
+                (
+                    "GET /rewards/markets/current?sponsored=false&next_cursor=NTAw ",
+                    200,
+                    format!(
+                        r#"{{"data":[{},{}],"next_cursor":"MTAwMA==","limit":2,"count":2}}"#,
+                        row("0x03", 90.0),
+                        row("0x01", 15.0)
+                    ),
+                ),
+                (
+                    "GET /rewards/markets/current?sponsored=false&next_cursor=MTAwMA",
+                    200,
+                    format!(
+                        r#"{{"data":[{}],"next_cursor":"LTE=","limit":2,"count":1}}"#,
+                        row("0x04", 7.0)
+                    ),
+                ),
+            ]);
+            let api = deposit_wallet_test_api();
+            let rows = api
+                .get_current_rewards_markets_api_at(
+                    format!("{base}/rewards/markets/current").as_str(),
+                    false,
+                )
+                .await
+                .expect("all pages");
+            let ids: Vec<&str> = rows.iter().map(|r| r.condition_id.as_str()).collect();
+            assert_eq!(ids, vec!["0x01", "0x02", "0x03", "0x04"]);
+            assert_eq!(rows[2].total_daily_rate, Some(90.0));
+            assert_eq!(server.join().expect("server").len(), 3);
+        });
+    }
+
+    #[test]
+    fn clob_current_rewards_fails_when_a_later_page_fails() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let (base, server) = spawn_canned_http_server(vec![
+                (
+                    "GET /rewards/markets/current?sponsored=true ",
+                    200,
+                    r#"{"data":[{"condition_id":"0x01","total_daily_rate":5}],"next_cursor":"NTAw"}"#
+                        .to_string(),
+                ),
+                (
+                    "GET /rewards/markets/current?sponsored=true&next_cursor=NTAw ",
+                    500,
+                    r#"{"error":"boom"}"#.to_string(),
+                ),
+            ]);
+            let api = deposit_wallet_test_api();
+            let err = api
+                .get_current_rewards_markets_api_at(
+                    format!("{base}/rewards/markets/current").as_str(),
+                    true,
+                )
+                .await
+                .expect_err("a failed page must not return a partial list");
+            assert!(err.to_string().contains("500"), "{err:#}");
+            server.join().expect("server");
+        });
+    }
+
+    #[test]
+    fn gamma_reward_discovery_requests_v1_and_v2_markets() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let (base, server) = spawn_canned_http_server(vec![(
+                "GET /markets/keyset?",
+                200,
+                r#"{"markets":[{"conditionId":"0x023fac02","slug":"highest-temperature-in-munich-on-december-3-2026-0c","version":"v2","rewardsMinSize":50,"rewardsMaxSpread":4.5,"clobRewards":[{"rewardsDailyRate":90}]}]}"#
+                    .to_string(),
+            )]);
+            let api = PolymarketApi::new(
+                base.clone(),
+                "https://clob.polymarket.com".to_string(),
+                None,
+                None,
+                None,
+                None,
+                Some(0),
+            );
+            let _ = api.get_rewards_markets_gamma(100, 1).await;
+            let seen = server.join().expect("server");
+            let request_line = seen[0].lines().next().unwrap_or_default().to_string();
+            assert!(request_line.contains("version=v1"), "{request_line}");
+            assert!(request_line.contains("version=v2"), "{request_line}");
+        });
+    }
+
+    #[test]
+    fn relayer_wallet_nonce_prefers_documented_endpoint_then_falls_back() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let api = deposit_wallet_test_api();
+            let signer = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
+            let (base, server) = spawn_canned_http_server(vec![(
+                "GET /v1/account/transactions/params?",
+                200,
+                format!(r#"{{"address":"{signer}","nonce":"42"}}"#),
+            )]);
+            let nonce = api
+                .fetch_relayer_wallet_nonce_at(base.as_str(), signer, "user-key", signer)
+                .await
+                .expect("documented nonce");
+            assert_eq!(nonce, "42");
+            let seen = server.join().expect("server");
+            let request = seen[0].to_ascii_lowercase();
+            assert!(request.contains("type=wallet"), "{request}");
+            assert!(request.contains(&format!("address={signer}")), "{request}");
+            assert!(request.contains("relayer_api_key: user-key"), "{request}");
+            assert!(
+                request.contains(&format!("relayer_api_key_address: {signer}")),
+                "{request}"
+            );
+
+            let (base, server) = spawn_canned_http_server(vec![
+                (
+                    "GET /v1/account/transactions/params?",
+                    404,
+                    r#"{"error":"not found"}"#.to_string(),
+                ),
+                ("GET /nonce?", 200, r#"{"nonce":9}"#.to_string()),
+            ]);
+            let nonce = api
+                .fetch_relayer_wallet_nonce_at(base.as_str(), signer, "user-key", signer)
+                .await
+                .expect("fallback nonce");
+            assert_eq!(nonce, "9");
+            let seen = server.join().expect("server");
+            assert!(seen[1].to_ascii_lowercase().contains("type=wallet"));
+        });
+    }
+
+    #[test]
+    fn data_api_v2_positions_follow_cursor_and_keep_v1_field_names() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let api = deposit_wallet_test_api();
+            let wallet = "0x1111111111111111111111111111111111111111";
+            let row = |token: &str, size: f64, redeemable: bool| {
+                serde_json::json!({
+                    "proxy_wallet": wallet,
+                    "token_id": token,
+                    "condition_id": TEST_V1_CONDITION,
+                    "current_size": size,
+                    "avg_price": 0.5,
+                    "current_price": 1.0,
+                    "entry_cost_usdc": size * 0.5,
+                    "current_value": size,
+                    "unrealized_pnl": size * 0.5,
+                    "realized_pnl": 0.0,
+                    "redeemable": redeemable,
+                    "mergeable": false,
+                    "negative_risk": false,
+                    "outcome": "Up",
+                    "outcome_index": 0,
+                    "status": if redeemable { "REDEEMABLE" } else { "OPEN" }
+                })
+            };
+            let page1 = serde_json::json!({
+                "data": [row(TEST_V1_TOKEN, 12.5, true)],
+                "pagination": {"limit": 100, "offset": 0, "has_more": true, "next_cursor": "c2"}
+            });
+            let page2 = serde_json::json!({
+                "data": [row(TEST_V2_TOKEN, 3.0, false)],
+                "pagination": {"limit": 100, "offset": 0, "has_more": false, "next_cursor": null}
+            });
+            let (base, server) = spawn_canned_http_server(vec![
+                ("GET /v2/positions?", 200, page1.to_string()),
+                ("GET /v2/positions?", 200, page2.to_string()),
+            ]);
+            let rows = api
+                .get_wallet_positions_v2_at(base.as_str(), wallet, Some(TEST_V1_CONDITION))
+                .await
+                .expect("positions");
+            let seen = server.join().expect("server");
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["asset"].as_str(), Some(TEST_V1_TOKEN));
+            assert_eq!(rows[0]["conditionId"].as_str(), Some(TEST_V1_CONDITION));
+            assert_eq!(rows[0]["size"].as_f64(), Some(12.5));
+            assert_eq!(rows[0]["avgPrice"].as_f64(), Some(0.5));
+            assert_eq!(rows[0]["curPrice"].as_f64(), Some(1.0));
+            assert_eq!(rows[0]["initialValue"].as_f64(), Some(6.25));
+            assert_eq!(rows[0]["cashPnl"].as_f64(), Some(6.25));
+            assert_eq!(rows[0]["current_size"].as_f64(), Some(12.5));
+            assert_eq!(rows[1]["asset"].as_str(), Some(TEST_V2_TOKEN));
+            let first = seen[0].to_ascii_lowercase();
+            assert!(first.contains(&format!("user={wallet}")), "{first}");
+            for request in &seen {
+                assert!(request.contains(&format!("condition={TEST_V1_CONDITION}")));
+                assert!(request.contains("limit=1000"));
+            }
+            assert!(first.contains("filter_amount=1"), "{first}");
+            assert!(first.contains("filter_type=tokens"), "{first}");
+            assert!(first.contains("include_archived=true"), "{first}");
+            assert!(first.contains("user-agent: api-client/1.0"), "{first}");
+            assert!(!first.contains("cursor="), "{first}");
+            assert!(seen[1].contains("cursor=c2"), "{}", seen[1]);
+
+            // A v2 row without current_size must fail the scan, not read as zero shares.
+            let mut broken = row(TEST_V1_TOKEN, 1.0, true);
+            broken.as_object_mut().unwrap().remove("current_size");
+            broken["size"] = serde_json::json!(10.0);
+            let (base, server) = spawn_canned_http_server(vec![(
+                "GET /v2/positions?",
+                200,
+                serde_json::json!({"data": [broken], "pagination": {"has_more": false, "next_cursor": null}})
+                    .to_string(),
+            )]);
+            let err = api
+                .get_wallet_positions_v2_at(base.as_str(), wallet, None)
+                .await
+                .expect_err("malformed row");
+            assert!(err.to_string().contains("Malformed v2 wallet position"));
+            server.join().expect("server");
+
+            // Retired v1 shape (bare array) is not accepted silently.
+            let (base, server) =
+                spawn_canned_http_server(vec![("GET /v2/positions?", 200, "[]".to_string())]);
+            assert!(api
+                .get_wallet_positions_v2_at(base.as_str(), wallet, None)
+                .await
+                .is_err());
+            server.join().expect("server");
+        });
+    }
+
+    #[test]
+    fn data_api_v2_activity_pages_until_limit_and_keeps_v1_field_names() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let api = deposit_wallet_test_api();
+            let user = "0x1111111111111111111111111111111111111111";
+            let row = |ts: i64| {
+                serde_json::json!({
+                    "proxy_wallet": user,
+                    "timestamp": ts,
+                    "condition_id": TEST_V1_CONDITION,
+                    "type": "TRADE",
+                    "size": 5.0,
+                    "usdc_size": 2.5,
+                    "transaction_hash": "0xabc",
+                    "price": 0.5,
+                    "token_id": TEST_V1_TOKEN,
+                    "side": "BUY",
+                    "outcome_index": 0
+                })
+            };
+            let page1 = serde_json::json!({
+                "data": [row(3), row(2)],
+                "pagination": {"has_more": true, "next_cursor": "n2"}
+            });
+            let page2 = serde_json::json!({
+                "data": [row(1), row(0)],
+                "pagination": {"has_more": true, "next_cursor": "n3"}
+            });
+            let (base, server) = spawn_canned_http_server(vec![
+                ("GET /v2/activity?", 200, page1.to_string()),
+                ("GET /v2/activity?", 200, page2.to_string()),
+            ]);
+            let rows = api
+                .get_user_activity_v2_at(base.as_str(), user, 3)
+                .await
+                .expect("activity");
+            let seen = server.join().expect("server");
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0]["usdcSize"].as_f64(), Some(2.5));
+            assert_eq!(rows[0]["transactionHash"].as_str(), Some("0xabc"));
+            assert_eq!(rows[0]["asset"].as_str(), Some(TEST_V1_TOKEN));
+            assert_eq!(rows[0]["conditionId"].as_str(), Some(TEST_V1_CONDITION));
+            assert_eq!(rows[2]["timestamp"].as_i64(), Some(1));
+            assert!(seen[0].contains("limit=3"), "{}", seen[0]);
+            assert!(seen[0]
+                .to_ascii_lowercase()
+                .contains("user-agent: api-client/1.0"));
+            assert!(seen[1].contains("cursor=n2"), "{}", seen[1]);
+        });
     }
 
     fn test_order_domain() -> Eip712Domain {
@@ -10275,7 +12208,8 @@ mod tests {
         order.salt = U256::from(salt);
         order.maker = maker;
         order.signer = maker;
-        order.tokenId = U256::from(1_u64);
+        // A CTF token ID (bit 40 set); small IDs such as 1 are Protocol V2 position IDs.
+        order.tokenId = U256::from(1_099_511_627_777_u64);
         order.makerAmount = U256::from(10_000_000_u64);
         order.takerAmount = U256::from(5_000_000_u64);
         order.timestamp = U256::from(1_700_000_000_000_u64);
@@ -10326,9 +12260,379 @@ mod tests {
             "same signed order payload must serialize identically"
         );
         assert_eq!(
-            PolymarketApi::fallback_order_id_from_signed_order(&signed_a),
+            PolymarketApi::fallback_order_id_from_signed_order(&signed_a, false),
             Some(format!("{:#x}", hash_a))
         );
+    }
+
+    #[test]
+    fn fallback_order_domain_tracks_negative_risk_contract() {
+        // A CTF token ID (bits 40..=103 set); a V2 position ID would use Exchange V3 for both.
+        let ctf_token = U256::from(1_099_511_628_775_u64);
+        let standard = PolymarketApi::order_v2_domain(false, ctf_token).expect("standard domain");
+        let negative = PolymarketApi::order_v2_domain(true, ctf_token).expect("neg-risk domain");
+        let standard_exchange = contract_config(POLYGON, false)
+            .and_then(|config| config.exchange_v2)
+            .expect("standard V2 exchange");
+        let negative_exchange = contract_config(POLYGON, true)
+            .and_then(|config| config.exchange_v2)
+            .expect("neg-risk V2 exchange");
+
+        assert_eq!(standard.verifying_contract, Some(standard_exchange));
+        assert_eq!(negative.verifying_contract, Some(negative_exchange));
+        assert_ne!(standard.verifying_contract, negative.verifying_contract);
+    }
+
+    // Fixed fields reproduced offline with @polymarket/client 0.11.0 (owner/deposit-wallet mode).
+    fn ts_sdk_vector_order(token_id: u64) -> ClobSignedOrder {
+        use polymarket_client_sdk_v2::clob::types::{OrderPayload, OrderSignature, OrderV2};
+
+        let mut order = OrderV2::default();
+        order.salt = U256::from(12_345_u64);
+        order.maker = AlloyAddress::from_str("0x1111111111111111111111111111111111111111")
+            .expect("maker address");
+        order.signer = order.maker;
+        order.tokenId = U256::from(token_id);
+        order.makerAmount = U256::from(50_000_000_u64);
+        order.takerAmount = U256::from(100_000_000_u64);
+        order.side = Side::Buy as u8;
+        order.signatureType = SignatureType::Poly1271 as u8;
+        order.timestamp = U256::from(1_700_000_000_000_u64);
+        ClobSignedOrder::builder()
+            .payload(OrderPayload::new(order, U256::from(1_700_001_000_u64)))
+            .signature(OrderSignature::Wrapped("0x".to_owned()))
+            .order_type(OrderType::GTD)
+            .owner(Uuid::nil())
+            .build()
+    }
+
+    #[test]
+    fn fallback_order_id_vectors_match_ts_sdk() {
+        for (token_id, neg_risk, expected) in [
+            (
+                1_099_511_628_775_u64,
+                false,
+                "0xef2dc34b06eb483a3917460e0255b71110b322c81596bda7df925fea10dcdbf7",
+            ),
+            (
+                1_099_511_628_775,
+                true,
+                "0xd531de0702495e144aafca8bd795047ba23723100fec2630dcde23856593f95a",
+            ),
+            // V2 position ID: Exchange V3 regardless of the neg-risk flag.
+            (
+                999,
+                false,
+                "0xdc459bfa9b25bca7d1715a8f5f989b77947f1b50736573ff150aeaeb2b83f948",
+            ),
+            (
+                999,
+                true,
+                "0xdc459bfa9b25bca7d1715a8f5f989b77947f1b50736573ff150aeaeb2b83f948",
+            ),
+        ] {
+            assert_eq!(
+                PolymarketApi::fallback_order_id_from_signed_order(
+                    &ts_sdk_vector_order(token_id),
+                    neg_risk,
+                ),
+                Some(expected.to_owned()),
+                "token={token_id} neg_risk={neg_risk}"
+            );
+        }
+    }
+
+    #[test]
+    fn protocol_v2_position_ids_choose_exchange_v3_and_conditional_v2() {
+        let exchange_v3 = AlloyAddress::from_str("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa")
+            .expect("Exchange V3");
+        // Live Gamma ids (1 Dec 2026): sol-updown-5m-1796102700 (v2) and eth-updown-5m (v1).
+        let v2_position = U256::from_str(
+            "514553003494873710844736705620616575910892155390266456003324522716706373632",
+        )
+        .unwrap();
+        let ctf_token = U256::from_str(
+            "88408878096515639470608267112099737184515011808070046323568271127856853087264",
+        )
+        .unwrap();
+        assert!(is_v2_position_id(v2_position));
+        assert!(is_v2_position_id(U256::from(999_u64)));
+        assert!(is_v2_position_id(U256::from(1_u64) << 39));
+        assert!(is_v2_position_id(U256::from(1_u64) << 104));
+        assert!(!is_v2_position_id(U256::from(1_u64) << 40));
+        assert!(!is_v2_position_id(U256::from(1_u64) << 103));
+        assert!(!is_v2_position_id(ctf_token));
+
+        for neg_risk in [false, true] {
+            let domain = PolymarketApi::order_v2_domain(neg_risk, v2_position).expect("V3");
+            assert_eq!(domain.version.as_deref(), Some("3"));
+            assert_eq!(domain.verifying_contract, Some(exchange_v3));
+            let domain = PolymarketApi::order_v2_domain(neg_risk, ctf_token).expect("V2");
+            assert_eq!(domain.version.as_deref(), Some("2"));
+            assert_eq!(
+                domain.verifying_contract,
+                contract_config(POLYGON, neg_risk).and_then(|config| config.exchange_v2)
+            );
+        }
+
+        assert_eq!(
+            PolymarketApi::conditional_asset_type(v2_position),
+            AssetType::ConditionalV2
+        );
+        assert_eq!(
+            PolymarketApi::conditional_asset_type(ctf_token),
+            AssetType::Conditional
+        );
+        let request =
+            polymarket_client_sdk_v2::clob::types::request::BalanceAllowanceRequest::builder()
+                .asset_type(PolymarketApi::conditional_asset_type(v2_position))
+                .token_id(U256::from(1_u64))
+                .signature_type(SignatureType::Poly1271)
+                .build();
+        assert_eq!(
+            request.query_params(None),
+            "?asset_type=CONDITIONAL-V2&token_id=1&signature_type=3"
+        );
+    }
+
+    async fn vector_client(
+        signer: &PrivateKeySigner,
+        signature_type: SignatureType,
+    ) -> ClobClient<Authenticated<Normal>> {
+        let mut builder = ClobClient::new("http://127.0.0.1:1", ClobConfig::default())
+            .unwrap()
+            .authentication_builder(signer)
+            .credentials(Credentials::default())
+            .signature_type(signature_type);
+        if signature_type != SignatureType::Eoa {
+            builder = builder.funder(
+                AlloyAddress::from_str("0x1111111111111111111111111111111111111111").unwrap(),
+            );
+        }
+        builder.authenticate().await.unwrap()
+    }
+
+    fn vector_signer() -> PrivateKeySigner {
+        // Public synthetic test scalar, never a credential.
+        let mut scalar = [0_u8; 32];
+        scalar[31] = 1;
+        PrivateKeySigner::from_bytes(&B256::from(scalar))
+            .unwrap()
+            .with_chain_id(Some(POLYGON))
+    }
+
+    #[tokio::test]
+    async fn deposit_wallet_signing_follows_the_callers_neg_risk_flag_and_exchange_v3() {
+        use polymarket_client_sdk_v2::clob::types::SignableOrder;
+
+        let signer = vector_signer();
+        let client = vector_client(&signer, SignatureType::Poly1271).await;
+        let signable = |token_id: u64| {
+            let signed = ts_sdk_vector_order(token_id);
+            SignableOrder::builder()
+                .payload(signed.payload)
+                .order_type(OrderType::GTD)
+                .build()
+        };
+        // The neg-risk cache says "standard"; the caller's flag wins for signature and id.
+        let token = U256::from(1_099_511_628_775_u64);
+        client.set_neg_risk(token, false);
+        let signed = client
+            .sign_with_neg_risk(&signer, signable(1_099_511_628_775), true)
+            .await
+            .unwrap();
+        // @polymarket/client 0.11.0 owner-mode neg-risk vector (prefix).
+        assert!(signed
+            .signature
+            .to_string()
+            .starts_with("0xe2a3528c00b39ad6c35f08faefa616d604bffd39dd10a2b21e1fac6e93eca3"));
+        assert_eq!(
+            PolymarketApi::fallback_order_id_from_signed_order(&signed, true).as_deref(),
+            Some("0xd531de0702495e144aafca8bd795047ba23723100fec2630dcde23856593f95a")
+        );
+
+        // A V2 position ID signs for Exchange V3 whatever the flag.
+        for neg_risk in [false, true] {
+            let signed = client
+                .sign_with_neg_risk(&signer, signable(999), neg_risk)
+                .await
+                .unwrap();
+            assert!(signed
+                .signature
+                .to_string()
+                .starts_with("0x494bf974c1a5895cb53ca44c05aa133b6f02d64e109b3fef5add9a6c904a3c"));
+        }
+    }
+
+    #[tokio::test]
+    async fn ecdsa_wallet_types_sign_v2_position_ids_for_exchange_v3() {
+        use polymarket_client_sdk_v2::clob::types::{OrderPayload, OrderV2, SignableOrder};
+
+        let signer = vector_signer();
+        for signature_type in [
+            SignatureType::Eoa,
+            SignatureType::Proxy,
+            SignatureType::GnosisSafe,
+        ] {
+            let client = vector_client(&signer, signature_type).await;
+            for (token_id, neg_risk) in [
+                (999_u64, false),
+                (999, true),
+                (1_099_511_628_775, false),
+                (1_099_511_628_775, true),
+            ] {
+                let mut order = OrderV2::default();
+                order.salt = U256::from(7_u64);
+                order.maker = if signature_type == SignatureType::Eoa {
+                    signer.address()
+                } else {
+                    AlloyAddress::from_str("0x1111111111111111111111111111111111111111").unwrap()
+                };
+                order.signer = signer.address();
+                order.tokenId = U256::from(token_id);
+                order.makerAmount = U256::from(5_000_000_u64);
+                order.takerAmount = U256::from(10_000_000_u64);
+                order.side = Side::Buy as u8;
+                order.signatureType = signature_type as u8;
+                let signable = SignableOrder::builder()
+                    .payload(OrderPayload::new(order.clone(), U256::ZERO))
+                    .order_type(OrderType::GTC)
+                    .build();
+                let signed = client
+                    .sign_with_neg_risk(&signer, signable, neg_risk)
+                    .await
+                    .unwrap();
+                let domain = PolymarketApi::order_v2_domain(neg_risk, order.tokenId).unwrap();
+                let expected = signer
+                    .sign_hash(&order.eip712_signing_hash(&domain))
+                    .await
+                    .unwrap();
+                assert_eq!(signed.signature, expected, "{signature_type:?} {token_id}");
+                assert_eq!(
+                    domain.version.as_deref(),
+                    Some(if token_id == 999 { "3" } else { "2" })
+                );
+            }
+        }
+    }
+
+    fn gamma_row(version: Option<&str>, clob: Option<&str>, positions: Option<Value>) -> Value {
+        let mut row = serde_json::json!({
+            "conditionId": "0x01233a07a77841a7915cf82821432cdfeb000000000000000000000000000000",
+            "id": "1",
+            "question": "Solana Up or Down",
+            "slug": "sol-updown-5m-1796102700",
+            "outcomes": "[\"Up\", \"Down\"]",
+            "active": true,
+            "closed": false
+        });
+        let obj = row.as_object_mut().unwrap();
+        if let Some(version) = version {
+            obj.insert("version".to_string(), Value::String(version.to_string()));
+        }
+        if let Some(clob) = clob {
+            obj.insert("clobTokenIds".to_string(), Value::String(clob.to_string()));
+        }
+        if let Some(positions) = positions {
+            obj.insert("positionIds".to_string(), positions);
+        }
+        row
+    }
+
+    // Live Gamma row shape (1 Dec 2026, sol-updown-5m-1796102700): positionIds is an array,
+    // clobTokenIds a JSON string listing the same ids.
+    const SOL_V2_UP: &str =
+        "514553003494873710844736705620616575910892155390266456003324522716706373632";
+    const SOL_V2_DOWN: &str =
+        "514553003494873710844736705620616575910892155390266456003324522716706373633";
+
+    #[test]
+    fn gamma_v2_rows_use_position_ids_and_fail_closed_on_mismatch() {
+        let clob = format!("[\"{SOL_V2_UP}\", \"{SOL_V2_DOWN}\"]");
+        let positions = serde_json::json!([SOL_V2_UP, SOL_V2_DOWN]);
+
+        let market = PolymarketApi::parse_market_from_gamma_value(gamma_row(
+            Some("v2"),
+            Some(clob.as_str()),
+            Some(positions.clone()),
+        ))
+        .expect("live v2 row");
+        let ids: Vec<String> =
+            serde_json::from_str(market.clob_token_ids.as_deref().unwrap()).unwrap();
+        assert_eq!(ids, vec![SOL_V2_UP.to_string(), SOL_V2_DOWN.to_string()]);
+
+        // V2 row without clobTokenIds: positionIds supply the ids.
+        let market = PolymarketApi::parse_market_from_gamma_value(gamma_row(
+            Some("v2"),
+            None,
+            Some(positions.clone()),
+        ))
+        .expect("v2 row without clobTokenIds");
+        assert!(market.clob_token_ids.unwrap().contains(SOL_V2_DOWN));
+
+        // V2 row whose clobTokenIds disagree with positionIds, reversed ids, an unknown version,
+        // version null, and a v1 row carrying a V2-shaped id are all refused.
+        let reversed = format!("[\"{SOL_V2_DOWN}\", \"{SOL_V2_UP}\"]");
+        let rejected = [
+            gamma_row(Some("v2"), Some(reversed.as_str()), Some(positions.clone())),
+            gamma_row(
+                Some("v2"),
+                None,
+                Some(serde_json::json!([SOL_V2_DOWN, SOL_V2_UP])),
+            ),
+            gamma_row(Some("v3"), Some(clob.as_str()), Some(positions.clone())),
+            gamma_row(Some("v1"), Some(clob.as_str()), None),
+            {
+                let mut row = gamma_row(None, Some(clob.as_str()), None);
+                row["version"] = Value::Null;
+                row
+            },
+        ];
+        for row in rejected {
+            let error = PolymarketApi::parse_market_from_gamma_value(row.clone())
+                .expect_err("must fail closed");
+            assert!(PolymarketApi::is_gamma_ids_rejected(&error), "{row}");
+        }
+
+        // A v1 row keeps its CTF clobTokenIds; its own positionIds are never used.
+        let ctf = "[\"88408878096515639470608267112099737184515011808070046323568271127856853087264\", \"85104401155050059066073139267820171601783337187439382788883311901037491240121\"]";
+        for version in [Some("v1"), None] {
+            let market = PolymarketApi::parse_market_from_gamma_value(gamma_row(
+                version,
+                Some(ctf),
+                Some(positions.clone()),
+            ))
+            .expect("v1 row");
+            assert!(market.clob_token_ids.unwrap().contains(
+                "88408878096515639470608267112099737184515011808070046323568271127856853087264"
+            ));
+        }
+    }
+
+    #[test]
+    fn active_markets_list_keeps_valid_v1_and_v2_rows_and_skips_rejected_ones() {
+        let clob = format!("[\"{SOL_V2_UP}\", \"{SOL_V2_DOWN}\"]");
+        let positions = serde_json::json!([SOL_V2_UP, SOL_V2_DOWN]);
+        let mut bad = gamma_row(Some("v2"), Some(clob.as_str()), Some(positions.clone()));
+        bad["slug"] = Value::String("bad-row".to_string());
+        bad["positionIds"] = serde_json::json!([SOL_V2_DOWN, SOL_V2_UP]);
+        let payload = serde_json::json!({
+            "events": [
+                {"markets": [
+                    gamma_row(Some("v2"), Some(clob.as_str()), Some(positions)),
+                    bad
+                ]},
+                {"markets": [gamma_row(
+                    Some("v1"),
+                    Some("[\"88408878096515639470608267112099737184515011808070046323568271127856853087264\", \"85104401155050059066073139267820171601783337187439382788883311901037491240121\"]"),
+                    None
+                )]}
+            ],
+            "next_cursor": null
+        });
+        let markets = active_markets_from_value(&payload).expect("page");
+        assert_eq!(markets.len(), 2);
+        assert!(markets.iter().all(|market| market.slug != "bad-row"));
     }
 
     #[test]
@@ -10359,5 +12663,133 @@ mod tests {
         let err = parse_active_markets_payload(malformed).expect_err("must fail");
         let text = err.to_string();
         assert!(text.contains("Failed to parse active markets event row"));
+    }
+
+    // Shapes copied from Gamma /events/slug/<slug> on 1 Dec 2026 (btc-updown-1h-1796097600,
+    // btc-updown-4h-1796086800 and the still-open btc-updown-1h-1796104800).
+    fn gamma_updown_event(
+        slug: &str,
+        closed: bool,
+        uma: Option<&str>,
+        outcome_prices: &str,
+        metadata: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        let mut market = serde_json::json!({
+            "slug": slug,
+            "outcomes": "[\"Up\", \"Down\"]",
+            "outcomePrices": outcome_prices,
+            "closed": closed,
+            "endDate": "2026-12-01T05:00:00Z"
+        });
+        if let Some(status) = uma {
+            market["umaResolutionStatus"] = serde_json::json!(status);
+        }
+        let mut event = serde_json::json!({
+            "slug": slug,
+            "closed": closed,
+            "endDate": "2026-12-01T05:00:00Z",
+            "markets": [market]
+        });
+        if let Some(metadata) = metadata {
+            event["eventMetadata"] = metadata;
+        }
+        event
+    }
+
+    const AFTER_END: i64 = 1_796_097_600 + 3_600 + 300;
+
+    #[test]
+    fn gamma_updown_outcome_reads_resolved_outcome_prices() {
+        let slug = "btc-updown-4h-1796086800";
+        let up = gamma_updown_event(slug, true, Some("resolved"), "[\"1\", \"0\"]", None);
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&up, slug, AFTER_END),
+            Some(true)
+        );
+        let down = gamma_updown_event(
+            slug,
+            true,
+            Some("resolved"),
+            "[\"0\", \"1\"]",
+            Some(serde_json::json!({"priceToBeat": 1.0, "finalPrice": 2.0})),
+        );
+        // Resolved outcome prices win over the published prices.
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&down, slug, AFTER_END),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn gamma_updown_outcome_uses_published_chainlink_prices_with_tie_up() {
+        let slug = "btc-updown-1h-1796097600";
+        let down = gamma_updown_event(
+            slug,
+            false,
+            None,
+            "[\"0.02\", \"0.98\"]",
+            Some(serde_json::json!({
+                "finalPrice": 60480.286202596624,
+                "priceToBeat": 60494.57810346816
+            })),
+        );
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&down, slug, AFTER_END),
+            Some(false)
+        );
+        let tie = gamma_updown_event(
+            slug,
+            false,
+            None,
+            "[\"0.5\", \"0.5\"]",
+            Some(serde_json::json!({"finalPrice": 60480.5, "priceToBeat": 60480.5})),
+        );
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&tie, slug, AFTER_END),
+            Some(true)
+        );
+        // Before the window ends there is no answer, even if prices are present.
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&tie, slug, 1_796_097_600 + 60),
+            None
+        );
+    }
+
+    #[test]
+    fn gamma_updown_outcome_never_guesses() {
+        let slug = "btc-updown-1h-1796104800";
+        // Open market: live mid prices and only priceToBeat.
+        let open = gamma_updown_event(
+            slug,
+            false,
+            None,
+            "[\"0.53\", \"0.47\"]",
+            Some(serde_json::json!({"priceToBeat": 60370.88092021908})),
+        );
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&open, slug, AFTER_END),
+            None
+        );
+        // Closed but not resolved: outcome prices are not final.
+        let pending = gamma_updown_event(slug, true, Some("proposed"), "[\"1\", \"0\"]", None);
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&pending, slug, AFTER_END),
+            None
+        );
+        // Hit-price style Yes/No market is not an Up/Down market.
+        let mut yes_no = gamma_updown_event(slug, true, Some("resolved"), "[\"1\", \"0\"]", None);
+        yes_no["markets"][0]["outcomes"] = serde_json::json!("[\"Yes\", \"No\"]");
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&yes_no, slug, AFTER_END),
+            None
+        );
+        // Wrong market slug inside a multi-market event.
+        let mut multi = gamma_updown_event(slug, true, Some("resolved"), "[\"1\", \"0\"]", None);
+        let other = multi["markets"][0].clone();
+        multi["markets"].as_array_mut().unwrap().push(other);
+        assert_eq!(
+            PolymarketApi::gamma_updown_outcome_from_event(&multi, "eth-updown-1h-1", AFTER_END),
+            None
+        );
     }
 }

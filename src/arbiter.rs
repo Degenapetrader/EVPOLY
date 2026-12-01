@@ -1,9 +1,7 @@
 use std::collections::HashMap;
 
 use crate::strategy::{
-    Direction, Timeframe, STRATEGY_ID_ENDGAME_SWEEP_V1, STRATEGY_ID_EVCURVE_V1,
-    STRATEGY_ID_EVSNIPE_V1, STRATEGY_ID_MM_SPORT_V1, STRATEGY_ID_PREMARKET_V1,
-    STRATEGY_ID_SESSIONBAND_V1,
+    Direction, Timeframe, STRATEGY_ID_EVSNIPE_V1, STRATEGY_ID_MM_SPORT_V1, STRATEGY_ID_PREMARKET_V1,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,18 +40,6 @@ impl ArbiterConfig {
         per_strategy_max_usd.insert(
             STRATEGY_ID_PREMARKET_V1.to_string(),
             env_f64("EVPOLY_ARB_STRAT_PREMARKET_MAX_USD", global_max_usd).max(0.0),
-        );
-        per_strategy_max_usd.insert(
-            STRATEGY_ID_ENDGAME_SWEEP_V1.to_string(),
-            env_f64("EVPOLY_ARB_STRAT_ENDGAME_MAX_USD", global_max_usd).max(0.0),
-        );
-        per_strategy_max_usd.insert(
-            STRATEGY_ID_EVCURVE_V1.to_string(),
-            env_f64("EVPOLY_ARB_STRAT_EVCURVE_MAX_USD", global_max_usd).max(0.0),
-        );
-        per_strategy_max_usd.insert(
-            STRATEGY_ID_SESSIONBAND_V1.to_string(),
-            env_f64("EVPOLY_ARB_STRAT_SESSIONBAND_MAX_USD", global_max_usd).max(0.0),
         );
         per_strategy_max_usd.insert(
             STRATEGY_ID_EVSNIPE_V1.to_string(),
@@ -393,9 +379,6 @@ fn dedupe_variant_key(intent: &StrategyIntent) -> String {
 fn strategy_priority(strategy_id: &str) -> u8 {
     match strategy_id {
         STRATEGY_ID_PREMARKET_V1 => 0,
-        STRATEGY_ID_ENDGAME_SWEEP_V1 => 1,
-        STRATEGY_ID_EVCURVE_V1 => 2,
-        STRATEGY_ID_SESSIONBAND_V1 => 3,
         STRATEGY_ID_EVSNIPE_V1 => 4,
         STRATEGY_ID_MM_SPORT_V1 => 5,
         _ => 9,
@@ -432,9 +415,7 @@ fn env_f64(key: &str, default: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::strategy::{
-        STRATEGY_ID_ENDGAME_SWEEP_V1, STRATEGY_ID_PREMARKET_V1, STRATEGY_ID_SESSIONBAND_V1,
-    };
+    use crate::strategy::{STRATEGY_ID_EVSNIPE_V1, STRATEGY_ID_PREMARKET_V1};
     use std::collections::HashMap;
 
     fn intent(
@@ -469,7 +450,7 @@ mod tests {
         let arbiter = Arbiter::new(cfg);
 
         let results = arbiter.submit_intents(vec![
-            intent(STRATEGY_ID_ENDGAME_SWEEP_V1, Direction::Up, 0.9, 30.0),
+            intent(STRATEGY_ID_EVSNIPE_V1, Direction::Up, 0.9, 30.0),
             intent(STRATEGY_ID_PREMARKET_V1, Direction::Down, 0.2, 30.0),
         ]);
 
@@ -498,7 +479,7 @@ mod tests {
             intent(STRATEGY_ID_PREMARKET_V1, Direction::Up, 0.9, 40.0),
             StrategyIntent {
                 token_id: "token-2".to_string(),
-                ..intent(STRATEGY_ID_ENDGAME_SWEEP_V1, Direction::Up, 0.8, 40.0)
+                ..intent(STRATEGY_ID_EVSNIPE_V1, Direction::Up, 0.8, 40.0)
             },
         ]);
         let approved = results
@@ -530,7 +511,7 @@ mod tests {
             },
             StrategyIntent {
                 token_id: "token-b".to_string(),
-                ..intent(STRATEGY_ID_ENDGAME_SWEEP_V1, Direction::Down, 0.8, 10.0)
+                ..intent(STRATEGY_ID_EVSNIPE_V1, Direction::Down, 0.8, 10.0)
             },
         ]);
 
@@ -583,22 +564,12 @@ mod tests {
         };
         let arbiter = Arbiter::new(cfg);
 
-        let dupe = intent(STRATEGY_ID_SESSIONBAND_V1, Direction::Up, 0.5, 25.0);
+        let dupe = intent(STRATEGY_ID_EVSNIPE_V1, Direction::Up, 0.5, 25.0);
         let results = arbiter.submit_intents(vec![dupe.clone(), dupe]);
         let rejected = results
             .iter()
             .filter(|r| r.status == ArbiterDecisionStatus::Rejected)
             .count();
         assert_eq!(rejected, 1);
-    }
-
-    #[test]
-    fn sessionband_has_explicit_priority_and_budget_cap() {
-        let cfg = ArbiterConfig::from_env();
-
-        assert_eq!(strategy_priority(STRATEGY_ID_SESSIONBAND_V1), 3);
-        assert!(cfg
-            .per_strategy_max_usd
-            .contains_key(STRATEGY_ID_SESSIONBAND_V1));
     }
 }

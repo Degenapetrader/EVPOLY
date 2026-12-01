@@ -14,14 +14,16 @@ The scheduler emits intents about 4 minutes before open:
 - `5m`: minute `%5 == 1`
 - `15m`: minute `%15 == 11`
 - `1h`: minute `56`
-- `4h`: minute `56` when hour `%4 == 3`
+- `4h`: minute `56` of the hour before a 4h open; 4h windows start at 00/04/08/12/16/20 America/New_York
 
 ## Discovery Behavior
 Premarket ladder prices are selected locally from deterministic mode settings. The runtime no longer calls a remote Premarket alpha endpoint before building the submit ladder.
 
-Market discovery:
-- Shared timeframe discovery is remote-first.
-- Local discovery fallback is enabled in runtime.
+Market discovery queries Polymarket directly:
+- 1h: `<sym>-updown-1h-<hour start>` first, then the legacy `<asset>-up-or-down-<month>-<day>[-<year>]-<h>am|pm-et` slugs.
+- 4h: `<sym>-updown-4h-<start>` with the ET-aligned start (e.g. `btc-updown-4h-1796101200` = 1 Dec 2026 00:00 EST).
+- 5m/15m: `<sym>-updown-<tf>-<start>`.
+- Only an exact slug match is accepted.
 
 ## Order Ladder
 Premarket uses a fixed base ladder per timeframe bucket and optional local Safe/Aggressive price bias.

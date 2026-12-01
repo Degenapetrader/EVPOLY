@@ -2832,25 +2832,6 @@ CREATE INDEX IF NOT EXISTS idx_strategy_feature_snapshot_transition_rejections_s
     Ok(())
 }
 
-fn ensure_evcurve_period_base_schema(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        r#"
-CREATE TABLE IF NOT EXISTS evcurve_period_bases_v1 (
-    symbol TEXT NOT NULL,
-    timeframe TEXT NOT NULL,
-    period_open_ts INTEGER NOT NULL,
-    base_mid REAL NOT NULL,
-    first_seen_ts_ms INTEGER NOT NULL,
-    PRIMARY KEY(symbol, timeframe, period_open_ts)
-);
-
-CREATE INDEX IF NOT EXISTS idx_evcurve_period_bases_ts
-    ON evcurve_period_bases_v1(period_open_ts DESC);
-"#,
-    )?;
-    Ok(())
-}
-
 fn ensure_mm_sport_holder_intel_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         r#"
@@ -5325,7 +5306,6 @@ ON CONFLICT(position_key) DO UPDATE SET
         ensure_lifecycle_wallet_schema(&conn)?;
         ensure_mm_market_state_schema(&conn)?;
         ensure_strategy_feature_snapshot_schema(&conn)?;
-        ensure_evcurve_period_base_schema(&conn)?;
         ensure_mm_sport_holder_intel_schema(&conn)?;
         ensure_wallet_sidecar_tables_conn(&conn)?;
         backfill_snapback_feature_snapshots_into_unified(&conn)?;
@@ -12579,6 +12559,35 @@ LIMIT 1
         })
     }
 
+    /// Remaining units, their proportional cost, and whether the scope has recorded entry units.
+    pub fn position_open_basis_for_scope(
+        &self,
+        strategy_id: &str,
+        timeframe: &str,
+        period_timestamp: u64,
+        token_id: &str,
+    ) -> Result<Option<(f64, f64, bool)>> {
+        let key = position_key(strategy_id, timeframe, period_timestamp, token_id);
+        self.with_conn_read(|conn| {
+            conn.query_row(
+                r#"
+SELECT remaining_units,
+       CASE WHEN entry_units > 0.0 THEN entry_cost * remaining_units / entry_units ELSE 0.0 END,
+       entry_units > 0.0
+FROM (
+    SELECT entry_units, entry_notional_usd + entry_fee_usd AS entry_cost,
+           MAX(entry_units - exit_units - COALESCE(inventory_consumed_units, 0.0), 0.0) AS remaining_units
+    FROM positions_v2 WHERE position_key=?1
+)
+"#,
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
     pub fn backfill_strategy_feature_snapshots_from_trade_events(
         &self,
         lookback_hours: i64,
@@ -14320,163 +14329,11 @@ LIMIT ?1
             Ok(out)
         })
     }
-
-    pub fn upsert_evcurve_period_base(
-        &self,
-        symbol: &str,
-        timeframe: &str,
-        period_open_ts: i64,
-        base_mid: f64,
-        first_seen_ts_ms: i64,
-    ) -> Result<()> {
-        if symbol.trim().is_empty()
-            || timeframe.trim().is_empty()
-            || period_open_ts <= 0
-            || !base_mid.is_finite()
-            || base_mid <= 0.0
-        {
-            return Ok(());
-        }
-        let symbol_norm = symbol.trim().to_ascii_uppercase();
-        let timeframe_norm = timeframe.trim().to_ascii_lowercase();
-        self.with_conn(|conn| {
-            conn.execute(
-                r#"
-INSERT OR IGNORE INTO evcurve_period_bases_v1 (
-    symbol, timeframe, period_open_ts, base_mid, first_seen_ts_ms
-)
-VALUES (?1, ?2, ?3, ?4, ?5)
-"#,
-                params![
-                    symbol_norm.as_str(),
-                    timeframe_norm.as_str(),
-                    period_open_ts,
-                    base_mid,
-                    first_seen_ts_ms
-                ],
-            )?;
-            Ok(())
-        })
-    }
-
-    pub fn get_evcurve_period_base(
-        &self,
-        symbol: &str,
-        timeframe: &str,
-        period_open_ts: i64,
-    ) -> Result<Option<f64>> {
-        if symbol.trim().is_empty() || timeframe.trim().is_empty() || period_open_ts <= 0 {
-            return Ok(None);
-        }
-        let symbol_norm = symbol.trim().to_ascii_uppercase();
-        let timeframe_norm = timeframe.trim().to_ascii_lowercase();
-        self.with_conn(|conn| {
-            let value = conn
-                .query_row(
-                    r#"
-SELECT base_mid
-FROM evcurve_period_bases_v1
-WHERE symbol = ?1
-  AND timeframe = ?2
-  AND period_open_ts = ?3
-LIMIT 1
-"#,
-                    params![
-                        symbol_norm.as_str(),
-                        timeframe_norm.as_str(),
-                        period_open_ts
-                    ],
-                    |row| row.get::<_, f64>(0),
-                )
-                .optional()?;
-            Ok(value.filter(|v| v.is_finite() && *v > 0.0))
-        })
-    }
-
-    pub fn get_evcurve_period_base_with_first_seen(
-        &self,
-        symbol: &str,
-        timeframe: &str,
-        period_open_ts: i64,
-    ) -> Result<Option<(f64, i64)>> {
-        if symbol.trim().is_empty() || timeframe.trim().is_empty() || period_open_ts <= 0 {
-            return Ok(None);
-        }
-        let symbol_norm = symbol.trim().to_ascii_uppercase();
-        let timeframe_norm = timeframe.trim().to_ascii_lowercase();
-        self.with_conn(|conn| {
-            let value = conn
-                .query_row(
-                    r#"
-SELECT base_mid, first_seen_ts_ms
-FROM evcurve_period_bases_v1
-WHERE symbol = ?1
-  AND timeframe = ?2
-  AND period_open_ts = ?3
-LIMIT 1
-"#,
-                    params![
-                        symbol_norm.as_str(),
-                        timeframe_norm.as_str(),
-                        period_open_ts
-                    ],
-                    |row| {
-                        let base_mid: f64 = row.get(0)?;
-                        let first_seen_ts_ms: i64 = row.get(1)?;
-                        Ok((base_mid, first_seen_ts_ms))
-                    },
-                )
-                .optional()?;
-            Ok(value.filter(|(v, _)| v.is_finite() && *v > 0.0))
-        })
-    }
-
-    pub fn set_evcurve_period_base(
-        &self,
-        symbol: &str,
-        timeframe: &str,
-        period_open_ts: i64,
-        base_mid: f64,
-        first_seen_ts_ms: i64,
-    ) -> Result<()> {
-        if symbol.trim().is_empty()
-            || timeframe.trim().is_empty()
-            || period_open_ts <= 0
-            || !base_mid.is_finite()
-            || base_mid <= 0.0
-        {
-            return Ok(());
-        }
-        let symbol_norm = symbol.trim().to_ascii_uppercase();
-        let timeframe_norm = timeframe.trim().to_ascii_lowercase();
-        self.with_conn(|conn| {
-            conn.execute(
-                r#"
-INSERT INTO evcurve_period_bases_v1 (
-    symbol, timeframe, period_open_ts, base_mid, first_seen_ts_ms
-)
-VALUES (?1, ?2, ?3, ?4, ?5)
-ON CONFLICT(symbol, timeframe, period_open_ts) DO UPDATE SET
-    base_mid = excluded.base_mid,
-    first_seen_ts_ms = excluded.first_seen_ts_ms
-"#,
-                params![
-                    symbol_norm.as_str(),
-                    timeframe_norm.as_str(),
-                    period_open_ts,
-                    base_mid,
-                    first_seen_ts_ms
-                ],
-            )?;
-            Ok(())
-        })
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signal_state::SignalState;
     use crate::strategy::{
         fallback_strategy, DecisionTelemetry, STRATEGY_ID_ENDGAME_SWEEP_V1, STRATEGY_ID_EVCURVE_V1,
         STRATEGY_ID_MM_SPORT_V1, STRATEGY_ID_PREMARKET_V1,
@@ -14704,12 +14561,7 @@ LIMIT 1
         let path = temp_db_path("context_unique");
         let db = TrackingDb::new(&path)?;
         let period = 1_700_000_000_u64;
-        let mut reactive = fallback_strategy(
-            Timeframe::M5,
-            period as i64,
-            &SignalState::default(),
-            "test",
-        );
+        let mut reactive = fallback_strategy(Timeframe::M5, period as i64, "test");
         reactive.strategy_id = STRATEGY_ID_TEST_PRIMARY.to_string();
         reactive.generated_at_ms = 1_000;
         reactive.source = "unit_test".to_string();
@@ -15158,12 +15010,7 @@ WHERE strategy_id=?1 AND timeframe='5m' AND period_timestamp=?2 AND token_id='to
         let path = temp_db_path("context_market_scope");
         let db = TrackingDb::new(&path)?;
         let period = 1_700_000_050_u64;
-        let mut btc = fallback_strategy(
-            Timeframe::M5,
-            period as i64,
-            &SignalState::default(),
-            "test-market",
-        );
+        let mut btc = fallback_strategy(Timeframe::M5, period as i64, "test-market");
         btc.strategy_id = STRATEGY_ID_TEST_PRIMARY.to_string();
         btc.market_key = "btc".to_string();
         btc.asset_symbol = "BTC".to_string();
@@ -18814,32 +18661,6 @@ WHERE lifecycle_key=?1
         assert!((row.settled_pnl_usd - 10.0).abs() < 1e-9);
         assert!((row.redeemed_cash_usd - 20.0).abs() < 1e-9);
         assert!((row.unresolved_redeem_usd).abs() < 1e-9);
-
-        drop(db);
-        cleanup_db(&path);
-        Ok(())
-    }
-
-    #[test]
-    fn evcurve_period_base_persists_across_restart() -> Result<()> {
-        let path = temp_db_path("evcurve_period_base_roundtrip");
-        let period_open_ts = 1_771_915_200_i64;
-        {
-            let db = TrackingDb::new(&path)?;
-            db.upsert_evcurve_period_base(
-                "XRP",
-                "15m",
-                period_open_ts,
-                1.33155,
-                1_771_915_201_000,
-            )?;
-            let base = db.get_evcurve_period_base("xrp", "15M", period_open_ts)?;
-            assert_eq!(base, Some(1.33155));
-        }
-
-        let db = TrackingDb::new(&path)?;
-        let base = db.get_evcurve_period_base("XRP", "15m", period_open_ts)?;
-        assert_eq!(base, Some(1.33155));
 
         drop(db);
         cleanup_db(&path);

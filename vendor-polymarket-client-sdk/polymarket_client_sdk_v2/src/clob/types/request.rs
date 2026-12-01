@@ -493,6 +493,21 @@ mod tests {
     }
 
     #[test]
+    fn conditional_v2_balance_allowance_request_as_params_should_succeed() {
+        let request = BalanceAllowanceRequest::builder()
+            .asset_type(AssetType::ConditionalV2)
+            .token_id(U256::from(1))
+            .signature_type(SignatureType::Eoa)
+            .build();
+
+        assert_eq!(
+            request.query_params(None),
+            "?asset_type=CONDITIONAL-V2&token_id=1&signature_type=0"
+        );
+        assert_eq!(AssetType::ConditionalV2.to_string(), "CONDITIONAL-V2");
+    }
+
+    #[test]
     fn user_rewards_earning_request_as_params_should_succeed() {
         let request = UserRewardsEarningRequest::builder()
             .date(NaiveDate::MIN)

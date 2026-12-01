@@ -164,7 +164,6 @@ pub struct EnqueueDecision {
 
 pub struct EnqueueDedupe {
     cooldown_ms: i64,
-    cooldown_evcurve_ms: i64,
     cooldown_evsnipe_ms: i64,
     seen_until_ms: HashMap<EntryLogicalKey, i64>,
 }
@@ -172,11 +171,6 @@ pub struct EnqueueDedupe {
 impl EnqueueDedupe {
     pub fn new(cooldown_ms: i64) -> Self {
         let cooldown_ms = cooldown_ms.max(0);
-        let cooldown_evcurve_ms = std::env::var("EVPOLY_ENTRY_DEDUPE_COOLDOWN_EVCURVE_MS")
-            .ok()
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(cooldown_ms.max(5_000))
-            .max(0);
         let cooldown_evsnipe_ms = std::env::var("EVPOLY_ENTRY_DEDUPE_COOLDOWN_EVSNIPE_MS")
             .ok()
             .and_then(|v| v.parse::<i64>().ok())
@@ -184,16 +178,13 @@ impl EnqueueDedupe {
             .max(0);
         Self {
             cooldown_ms,
-            cooldown_evcurve_ms,
             cooldown_evsnipe_ms,
             seen_until_ms: HashMap::new(),
         }
     }
 
     fn cooldown_for_key_ms(&self, key: &EntryLogicalKey) -> i64 {
-        if key.strategy_id == "evcurve_v1" {
-            self.cooldown_evcurve_ms
-        } else if key.strategy_id == "evsnipe_v1" {
+        if key.strategy_id == "evsnipe_v1" {
             self.cooldown_evsnipe_ms
         } else {
             self.cooldown_ms

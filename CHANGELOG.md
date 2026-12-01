@@ -1,5 +1,28 @@
 # EVPoly Changelog
 
+## 2.7.0 — 2026-12-01
+
+- Polymarket Protocol V2 order signing (ExchangeV3, EIP-712 domain version "3", V2 position ids, CONDITIONAL-V2 balances, Gamma version filter) for every wallet type: EOA (0), Magic/Proxy (1), Safe (2) and Deposit Wallet (3).
+- Full Deposit Wallet support (`POLY_SIGNATURE_TYPE=3`, `POLY_DEPOSIT_WALLET_ADDRESS`), including the relayer WALLET batch for gasless on-chain actions. Wallets are imported from the user's own private key only; the app and runtime never create a wallet.
+- At startup the bot sets missing trading approvals and checks them again. A Deposit Wallet uses one gasless WALLET batch, a Proxy or Safe uses one gasless relayer request, and an EOA sends direct transactions. Without a relayer key or enough POL, the bot warns and trades wherever approvals exist. `EVPOLY_AUTO_APPROVE=false` runs the check only. Each sent approval is logged as `wallet_approval_sent`.
+- Startup now approves the standard CtfCollateralAdapter on Conditional Tokens and Polymarket's AutoRedeemer on both Conditional Tokens and PositionManager.
+- `/manual/auto-redeem` checks and toggles the AutoRedeemer on both contracts. It reports enabled only when both approvals are set.
+- Standard V1 merges and redemptions now pay pUSD through CtfCollateralAdapter. A failed market lookup stops a single submission and refuses a batch merge. The sweep then merges per condition.
+- The approval check counts a pUSD allowance only when it is effectively unlimited. Before sending approvals, an EOA tries another RPC if a gas estimate, fee estimate or balance read fails or times out. All sends and receipts use the RPC that passed those checks.
+- Relayer requests from the same bot share a nonce lock through confirmation. Mixed-case wallet addresses require a valid checksum, and `--wallet-check` rejects a deposit wallet address that matches its signer.
+- Portfolio sync keeps held positions on ended markets for settlement when their balance reads zero.
+- Polymarket's AutoRedeemer collects V2 winnings. A V2 winner is booked only once its wallet has the AutoRedeemer approval; until then it stays pending. V2 token IDs are matched numerically against the CLOB market, and an unlisted token stays unresolved.
+- Wallet position scans request 1,000 rows per page from Polymarket Data API v2. Premarket take-profit requests positions for the one condition it needs.
+- WebSocket subscriptions use Eastern Time for the previous, current and next four-hour Up/Down windows. MM Sport holder analysis skips exit timing when the market end date has no time of day.
+- New `--wallet-check` self-check: reads the same config as a normal start, places no orders, sends no transactions or approvals and prints one JSON line (wallet type, signer, funder, CLOB auth, collateral, approvals, relayer key). Exit code 0 = ready, 2 = setup incomplete (including a `RELAYER_API_KEY_ADDRESS` that is not the signer), 1 = error. It works from env alone when there is no `config.json` (it never creates one), writes no files and takes no locks, so it can run beside a running bot.
+- MM 2.0 (`mm_sport_v1`, off by default): the CLOB current-rewards fallback reads every page (it read 1 of 18) and Gamma reward discovery includes Protocol V2 markets; docs corrected (collateral cap fixed at 0.45, top-bid floor 0.05, quote expiry 185-300 s).
+- 1h, 4h and daily Up/Down markets are found under Polymarket's current slugs (`<sym>-updown-1h-<hour start>`, `<sym>-updown-4h-<start>`, `<sym>-updown-1d-<12:00 ET start>`) for BTC, ETH, SOL, XRP, DOGE, BNB and HYPE; the old `<asset>-up-or-down-...` slugs remain a fallback. 4h windows follow the ET clock and daily windows are now DST-correct, so Premarket 1h/4h find their markets again.
+- Settlement fallback for crypto Up/Down markets uses Polymarket's own result (Gamma outcome prices, else the published Chainlink start/final prices; Up when final >= start) instead of Binance/Coinbase candles. Without an answer the bot waits for the CLOB winner; EVSnipe hit-price markets are excluded.
+- Polymarket RTDS is removed (the Endgame oracle guard was its only user). No Chainlink key or relay is needed.
+- Removed the retired strategies Endgame (`endgame_sweep_v1`), EVCurve (`evcurve_v1`) and SessionBand (`sessionband_v1`) and their dead code: the strategy modules and plan tables, the Binance/Coinbase/Hyperliquid signal feeds and feature engine that only they started, the `alpha_service` server, the legacy 15-minute bins (`polymarket-arbitrage-bot-limit`, `main_dual_limit_045`, `price_monitor`), the unrelated `test_predict_fun` bin and the unused Kelly module. Their env keys, admin settings and guides are gone and old saved toggles are ignored. The strategy ids stay as labels for old history rows, any unfilled BUY they left is still cancelled, and their positions still close and redeem normally.
+- Admin API: `/bot/schema`, `/bot/strategy` and `/ui/strategies` list only Premarket, EVSnipe and MM 2.0, and `/bot/reset` no longer writes Endgame/EVCurve toggles. The health status drops the signal and Coinbase feed fields (`signal_stale`, `coinbase_stale` and related keys).
+- Security: compatible dependency updates (rustls, rustls-webpki, webpki roots, url, tokio, rustix, quinn) and renewed cargo-audit exceptions; see `docs/security-release-2.7.0.md`.
+
 ## 2.6.3 — 2026-09-18
 
 - Remove Alpha and EVPOLY hosted onboarding/signing dependencies. Use direct Polymarket discovery and local private-key signing.

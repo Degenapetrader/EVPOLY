@@ -4714,8 +4714,6 @@ async fn main() -> Result<()> {
         config.trading.clone(),
         args.simulation,
         None,
-        None,
-        None,
     )?);
 
     let state = AppState {

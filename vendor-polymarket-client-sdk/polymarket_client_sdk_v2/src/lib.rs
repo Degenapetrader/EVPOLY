@@ -147,6 +147,18 @@ pub fn contract_config(chain_id: ChainId, is_neg_risk: bool) -> Option<&'static 
     }
 }
 
+/// Polymarket Protocol V2 exchange (Exchange V3, EIP-712 domain version `"3"`) on Polygon.
+/// Orders for V2 position IDs ([`is_v2_position_id`]) are signed for this contract.
+pub const EXCHANGE_V3: Address = address!("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa");
+
+/// True for a Polymarket Protocol V2 position ID: the reserved bits 40..=103 are clear.
+/// This is the test `@polymarket/client` uses to route an order to Exchange V3
+/// (domain version "3"); a CTF token ID is a hash and keeps those bits set.
+#[must_use]
+pub fn is_v2_position_id(token_id: crate::types::U256) -> bool {
+    (token_id & (crate::types::U256::from(u64::MAX) << 40)) == crate::types::U256::ZERO
+}
+
 /// Returns the wallet contract configuration for the given chain ID.
 #[must_use]
 pub fn wallet_contract_config(chain_id: ChainId) -> Option<&'static WalletContractConfig> {

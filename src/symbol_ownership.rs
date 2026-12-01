@@ -1,7 +1,4 @@
-use crate::strategy::{
-    STRATEGY_ID_ENDGAME_SWEEP_V1, STRATEGY_ID_EVCURVE_V1, STRATEGY_ID_EVSNIPE_V1,
-    STRATEGY_ID_PREMARKET_V1,
-};
+use crate::strategy::{STRATEGY_ID_EVSNIPE_V1, STRATEGY_ID_PREMARKET_V1};
 
 const SPECIAL_SYMBOLS: [&str; 3] = ["DOGE", "BNB", "HYPE"];
 
@@ -18,10 +15,7 @@ pub fn strategy_allows_symbol(strategy_id: &str, symbol: &str) -> bool {
     if !SPECIAL_SYMBOLS.contains(&normalized.as_str()) {
         return true;
     }
-    matches!(
-        strategy_id,
-        STRATEGY_ID_ENDGAME_SWEEP_V1 | STRATEGY_ID_EVSNIPE_V1
-    )
+    strategy_id == STRATEGY_ID_EVSNIPE_V1
 }
 
 pub fn filter_symbols_for_strategy(strategy_id: &str, symbols: &[String]) -> Vec<String> {
@@ -48,10 +42,7 @@ pub fn default_symbols_for_strategy(strategy_id: &str) -> Vec<String> {
         "SOL".to_string(),
         "XRP".to_string(),
     ];
-    if matches!(
-        strategy_id,
-        STRATEGY_ID_ENDGAME_SWEEP_V1 | STRATEGY_ID_EVSNIPE_V1
-    ) {
+    if strategy_id == STRATEGY_ID_EVSNIPE_V1 {
         let mut extended = default;
         extended.push("DOGE".to_string());
         extended.push("BNB".to_string());
@@ -76,10 +67,7 @@ pub fn parse_symbols_csv_for_strategy(strategy_id: &str, raw: &str) -> Vec<Strin
 }
 
 pub fn strategy_uses_core_symbols_only(strategy_id: &str) -> bool {
-    matches!(
-        strategy_id,
-        STRATEGY_ID_PREMARKET_V1 | STRATEGY_ID_EVCURVE_V1
-    )
+    strategy_id == STRATEGY_ID_PREMARKET_V1
 }
 
 #[cfg(test)]
@@ -87,15 +75,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn symbol_ownership_specials_are_endgame_and_evsnipe_only() {
+    fn symbol_ownership_specials_are_evsnipe_only() {
         for special in SPECIAL_SYMBOLS {
-            assert!(strategy_allows_symbol(
-                STRATEGY_ID_ENDGAME_SWEEP_V1,
-                special
-            ));
             assert!(strategy_allows_symbol(STRATEGY_ID_EVSNIPE_V1, special));
             assert!(!strategy_allows_symbol(STRATEGY_ID_PREMARKET_V1, special));
-            assert!(!strategy_allows_symbol(STRATEGY_ID_EVCURVE_V1, special));
         }
     }
 
@@ -103,11 +86,11 @@ mod tests {
     fn parser_filters_disallowed_symbols_by_strategy() {
         let raw = "btc,eth,sol,xrp,doge,bnb,hype";
         assert_eq!(
-            parse_symbols_csv_for_strategy(STRATEGY_ID_EVCURVE_V1, raw),
+            parse_symbols_csv_for_strategy(STRATEGY_ID_PREMARKET_V1, raw),
             vec!["BTC", "ETH", "SOL", "XRP"]
         );
         assert_eq!(
-            parse_symbols_csv_for_strategy(STRATEGY_ID_ENDGAME_SWEEP_V1, raw),
+            parse_symbols_csv_for_strategy(STRATEGY_ID_EVSNIPE_V1, raw),
             vec!["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"]
         );
     }

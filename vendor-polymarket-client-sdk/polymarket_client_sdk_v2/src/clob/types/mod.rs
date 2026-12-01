@@ -335,6 +335,10 @@ pub enum AssetType {
     #[default]
     Collateral,
     Conditional,
+    /// Polymarket Protocol V2 positions (PositionManager), sent as `CONDITIONAL-V2`.
+    #[serde(rename = "CONDITIONAL-V2")]
+    #[strum(serialize = "CONDITIONAL-V2")]
+    ConditionalV2,
     /// Unknown asset type from the API (captures the raw value for debugging).
     #[serde(untagged)]
     Unknown(String),

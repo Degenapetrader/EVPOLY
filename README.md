@@ -1,6 +1,6 @@
 # EVPoly
 
-EVPoly is a Rust trading engine for Polymarket with multiple strategy loops, shared arbiter/risk enforcement, persistent tracking (`tracking.db`), remote alpha integrations, and a standalone manual execution API.
+EVPoly is a Rust trading engine for Polymarket with multiple strategy loops, shared arbiter/risk enforcement, persistent tracking (`tracking.db`), and a standalone manual execution API.
 
 **Hosted option:** [EVPLUS](https://www.evplus.ai/) runs a Polymarket trading bot for you 24/7, no server needed, from your own wallet with a trade-only key that cannot withdraw. Its last 30 days, after fees and losses included, are public on the [Track Record](https://www.evplus.ai/track-record).
 
@@ -26,27 +26,22 @@ Licensed under [PolyForm Noncommercial 1.0.0](LICENSE).
 
 ## Strategy Set
 - `premarket_v1`
-- `endgame_sweep_v1` (retired)
-- `evcurve_v1` (retired)
-- `sessionband_v1` (disabled)
 - `evsnipe_v1`
 - `mm_sport_v1` (MM 2.0)
 
+Endgame (`endgame_sweep_v1`), EVCurve (`evcurve_v1`) and SessionBand (`sessionband_v1`) were removed in 2.7.0.
+
 ## Current Default Runtime Profile
 - Strategy toggles default ON: `premarket`, `evsnipe`
-- Strategy toggles default OFF: `mm_sport`; Endgame, EVCurve and SessionBand cannot be enabled
+- Strategy toggles default OFF: `mm_sport`
 - Default symbols (`premarket`): `BTC,ETH,SOL,XRP`
-- Default symbols (`evcurve`, `sessionband`): `BTC,ETH,SOL,XRP`
-- Default symbols (`endgame`, `evsnipe`): `BTC,ETH,SOL,XRP,DOGE,BNB,HYPE`
+- Default symbols (`evsnipe`): `BTC,ETH,SOL,XRP,DOGE,BNB,HYPE`
 
 Defaults are defined by runtime config loaders and reflected in `.env.example` / `.env.full.example`.
 
 ## Docs
 ### Per-strategy guides
 - [Premarket v1](docs/premarket_v1.md)
-- [Endgame Sweep v1](docs/endgame_sweep_v1.md)
-- [EVcurve v1](docs/evcurve_v1.md)
-- [S-Band v1](docs/sessionband_v1.md)
 - [EVSnipe v1](docs/evsnipe_v1.md)
 - [MM 2.0](docs/mm_sport_v1.md)
 
@@ -65,9 +60,52 @@ Defaults are defined by runtime config loaders and reflected in `.env.example` /
    `cargo build --release --bin polymarket-arbitrage-bot`
 4. Create env file:
    `cp .env.example .env`
-5. Fill wallet fields and strategy base sizes in `.env`.
-6. Start:
+5. Fill wallet fields (see [Wallet Setup](#wallet-setup)) and strategy base sizes in `.env`.
+6. Check the wallet setup (no orders, no transactions):
+   `./target/release/polymarket-arbitrage-bot --wallet-check`
+7. Start:
    `./ev start live`
+
+## Wallet Setup
+EVPoly imports the wallet of your existing Polymarket account. It never creates a wallet. Create and fund the account, deposit and withdraw on polymarket.com. The bot sets the trading approvals itself (see step 4).
+
+| Wallet type | `POLY_SIGNATURE_TYPE` | Who has it | Address field |
+| --- | --- | --- | --- |
+| Deposit Wallet | `3` | Default for Polymarket account wallets deployed on or after 4 May 2026 | `POLY_DEPOSIT_WALLET_ADDRESS` (`POLY_FUNDER_WALLET_ADDRESS` is an accepted alias) |
+| Proxy (Magic) | `1` | Legacy email/Google sign-ups | `POLY_PROXY_WALLET_ADDRESS` |
+| Safe | `2` | Legacy MetaMask/Rabby sign-ups | `POLY_PROXY_WALLET_ADDRESS` |
+| EOA | `0` | EOAs that Polymarket allowlisted for trading | none |
+
+All four types sign Polymarket Protocol V2 orders. `.env.example` starts new profiles on type `3`; an existing `.env` keeps the type it already sets.
+
+1. **Wallet address.** On polymarket.com, open the profile menu and copy your account wallet address. That is the Deposit, Proxy or Safe wallet that holds your pUSD. Any hex case is accepted.
+2. **Private key.** `POLY_PRIVATE_KEY` is the key of the signer (owner) of that wallet:
+   - Email (Magic) accounts: while signed in to polymarket.com, open `https://reveal.magic.link/polymarket` and reveal the key (Polymarket Help Center: "How do I export my key?").
+   - MetaMask, Rabby or another external wallet: the signer is that wallet; export its private key from the wallet app.
+   - The key controls all funds in the account. It stays on this machine. Polymarket never asks for it; never share it.
+3. **Relayer API key** (needed for types 1, 2 and 3). On polymarket.com go to Settings -> API Keys -> Relayer API Keys (`https://polymarket.com/settings?tab=api-keys`) and create a key. Set `RELAYER_API_KEY` to the key and `RELAYER_API_KEY_ADDRESS` to the signer address shown with it (a different address is reported as a setup error). It pays for gasless on-chain actions: missing approvals, V1 redeem, merge and pUSD wrap, including the Deposit Wallet relayer batch. Placing orders does not need it.
+4. **Approvals are automatic.** At startup the bot checks 13 approvals and sends only the missing ones. It checks pUSD allowances for the Polymarket V2 Exchange, CTF Exchange, Neg Risk CTF Exchange and both neg-risk adapters (`0xd91E...` and `0xadA2...`). It checks Conditional Tokens approvals for the CTF and Neg Risk CTF exchanges, both neg-risk adapters, the standard CtfCollateralAdapter and the Polymarket AutoRedeemer. It checks PositionManager approvals for the V2 Exchange and the AutoRedeemer. A Deposit Wallet sends missing approvals in one gasless relayer batch and a Proxy or Safe wallet in one gasless relayer request (both need the relayer key from step 3). An EOA estimates gas for each missing approval, sums the estimates and multiplies by the current maximum fee per gas. It sends direct transactions only when its POL balance covers the total. Without the relayer key or enough POL, the bot logs a warning and trades wherever approvals already exist. `EVPOLY_AUTO_APPROVE=false` turns this off (check and warn only).
+5. **Winnings.** Once the bot sets the PositionManager approval, Polymarket's AutoRedeemer (`0xa1200000d0002264C9a1698e001292D00E1b00af`) can collect V2 winnings. A winning position stays pending while its wallet lacks the approval.
+6. **Check the setup:**
+
+```bash
+./target/release/polymarket-arbitrage-bot --wallet-check
+```
+
+It reads the same env as a normal start (`.env` and process env; `config.json` only when it exists, and it never creates it), places no orders, sends no transactions or approvals, writes no files, takes no locks (it can run while the bot runs), never prints secrets, and prints one JSON line:
+
+```json
+{"ok":true,"version":"2.7.0","wallet_type":"deposit","signer":"0x...","funder":"0x...","clob_auth":"ok","collateral_usd":100.0,"approvals":{"complete":true,"missing":[]},"relayer_key":"present","errors":[]}
+```
+
+Exit code `0` = ready, `2` = runs but setup is incomplete (missing approvals, a Deposit/Proxy/Safe wallet without a relayer key, or a `RELAYER_API_KEY_ADDRESS` that is not the signer address, listed in `errors`), `1` = error (bad config or CLOB auth failed). Missing approvals are sent by the bot at its next start. The desktop apps run the same check through their bundled bot (`evpoly-bot --wallet-check`).
+
+## Market Data and Settlement
+- No Chainlink key, Chainlink client or relay is needed. Polymarket publishes the Chainlink start and final prices of each crypto Up/Down market itself.
+- Polymarket RTDS is no longer used (removed in 2.7.0). Its only user was the Endgame oracle guard; Endgame was removed in 2.7.0. The `EVPOLY_ENDGAME_RTDS_*` env keys are gone.
+- Crypto Up/Down markets (5m, 15m, 1h, 4h, daily) resolve on the Chainlink 60-second TWAP stream: Up when the final value is greater than or equal to the start value (a tie is Up).
+- Discovery uses Polymarket's current slugs for BTC, ETH, SOL, XRP, DOGE, BNB and HYPE: `<sym>-updown-1h-<hour start>`, `<sym>-updown-4h-<start>` (4h windows start at 00/04/08/12/16/20 ET) and `<sym>-updown-1d-<12:00 ET start>` (daily windows run 12:00 ET to 12:00 ET, 23 or 25 hours on DST weekends). The older `<asset>-up-or-down-...` slugs are tried as a fallback.
+- Settlement: the CLOB winner flags decide first. If they are late, the bot uses Polymarket's own result from Gamma (final `outcomePrices` once resolved, else the published `finalPrice` vs `priceToBeat`). Exchange candles (Binance/Coinbase) are never used for Up/Down settlement; without an answer the bot keeps waiting. EVSnipe hit-price markets are not part of this fallback.
 
 ## Runtime Control (Required)
 Use `./ev` for bot lifecycle control. Do not run live bot with direct `cargo run` for the main runtime.
@@ -103,13 +141,14 @@ bash scripts/verify_env_coverage.sh --env-file .env
 - Builder fees apply to all trades: 0.1% on both taker and maker fills.
 - Leave `POLY_BUILDER_CODE` blank unless you are intentionally testing an advanced override.
 - Builder fee rates are not configured locally. The CLOB validates the builder code and applies the active server-side rates at match time.
-- Gasless proxy/safe approvals, merge and redeem require the user's own `RELAYER_API_KEY` and `RELAYER_API_KEY_ADDRESS` from [Polymarket](https://polymarket.com/settings?tab=api-keys). These are separate from locally derived CLOB trading credentials.
+- Orders use Polymarket Protocol V2 signing for all four wallet types (see [Wallet Setup](#wallet-setup)).
+- Gasless Proxy/Safe/Deposit wallet actions (missing approvals, V1 redeem, merge, pUSD wrap) require the user's own `RELAYER_API_KEY` and `RELAYER_API_KEY_ADDRESS` from [Polymarket](https://polymarket.com/settings?tab=api-keys). These are separate from locally derived CLOB trading credentials. The bot sends missing approvals itself at startup (`EVPOLY_AUTO_APPROVE`, default on); an EOA pays their gas in POL.
 - Discovery queries Polymarket directly. Premarket uses its existing local ladder policy; EVSnipe retains its existing Hit-market strategy.
 - Alpha hosts, EVPOLY AWS onboarding/signing and api-web/Magic wallet creation are no longer used. Import your existing signer private key; keep its matching wallet mode and funder address.
-- Endgame and EVCurve are retired, including for saved profiles. SessionBand remains disabled. Existing positions retain the existing close/redeem paths.
+- Endgame, EVCurve and SessionBand were removed in 2.7.0. Their saved-profile toggles and env keys are ignored, and the ladder cancel loop cancels any unfilled BUY order they left behind. Existing positions from them keep the normal close/redeem paths.
 
 ## Setup Doctor
-Run `python3 scripts/setup_doctor.py --env-file .env` to check local wallet fields and optional gasless relayer credentials. It is advisory and does not gate trading on EVPOLY service credentials.
+Run `python3 scripts/setup_doctor.py --env-file .env` to check local wallet fields and optional gasless relayer credentials. It is advisory, reads only the env file and does not gate trading on EVPOLY service credentials. For a live check of CLOB auth, collateral and approvals use `--wallet-check` (see [Wallet Setup](#wallet-setup)).
 
 ## Manual Endpoint Service
 Standalone HTTP API binary:
@@ -158,7 +197,7 @@ If strategy logic/risk/sizing/defaults change, update `strategy-changelog.md` in
 
 ## Polymarket CLOB V2 migration notes
 
-This local branch has been migrated for Polymarket CLOB V2 while preserving the six public EVPOLY strategy decision paths.
+This local branch has been migrated for Polymarket CLOB V2 while preserving the public EVPOLY strategy decision paths (Premarket, EVSnipe, MM 2.0).
 
 Runtime-level changes in this branch:
 
@@ -178,4 +217,4 @@ Operational cutover guidance:
 3. Confirm order timing reports `builder_code_configured=true`; leave `POLY_BUILDER_CODE` blank unless overriding the built-in official code.
 4. Confirm active builder fee rates from Polymarket, for example `/fees/builder-fees/<builderCode>`; scheduled fee changes may not be active immediately.
 5. Stop live trading and cancel resting orders before the Polymarket V2 cutover window.
-6. Keep main2 on the CLOB V2 API surface; the alpha service separately preserves SDK v1 compatibility for old clients.
+6. Keep main2 on the CLOB V2 API surface.

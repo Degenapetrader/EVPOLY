@@ -8,19 +8,29 @@
 [advisories]
 informational_warnings = ["unmaintained", "unsound", "notice"]
 ignore = [
-  # Reviewed 2026-09-18; see docs/security-release-2.6.3.md for dependency paths and reachability.
-  # expires: 2026-10-31 id: RUSTSEC-2025-0012 reason: unmaintained SDK backoff; migration would change retry behavior; no vulnerability reported.
+  # Reviewed 2026-12-01; see docs/security-release-2.7.0.md for dependency paths and reachability.
+  # expires: 2027-03-31 id: RUSTSEC-2025-0012 reason: unmaintained backoff still used by the SDK ws feature (CLOB websocket); no vulnerability reported.
   "RUSTSEC-2025-0012",
-  # expires: 2026-10-31 id: RUSTSEC-2024-0384 reason: unmaintained clock dependency via SDK backoff; no vulnerability reported.
+  # expires: 2027-03-31 id: RUSTSEC-2024-0384 reason: unmaintained clock dependency via SDK backoff; no vulnerability reported.
   "RUSTSEC-2024-0384",
-  # expires: 2026-10-31 id: RUSTSEC-2024-0436 reason: unmaintained compile-time macro dependency via Alloy; no runtime dependency.
+  # expires: 2027-03-31 id: RUSTSEC-2024-0436 reason: unmaintained compile-time macro dependency via Alloy; no runtime dependency.
   "RUSTSEC-2024-0436",
-  # expires: 2026-10-31 id: RUSTSEC-2026-0173 reason: unmaintained compile-time macro error handling via Alloy; no runtime dependency.
+  # expires: 2027-03-31 id: RUSTSEC-2026-0173 reason: unmaintained compile-time macro error handling via Alloy; no runtime dependency.
   "RUSTSEC-2026-0173",
-  # expires: 2026-10-31 id: RUSTSEC-2024-0388 reason: lockfile-only unmaintained macro; cargo tree --target all reports no active dependency path.
+  # expires: 2027-03-31 id: RUSTSEC-2024-0388 reason: lockfile-only unmaintained macro; cargo tree --target all reports no active dependency path.
   "RUSTSEC-2024-0388",
-  # expires: 2026-10-31 id: RUSTSEC-2026-0253 reason: Alloy uses only u64/B256 LRU keys without Drop; the advisory requires a panicking key Drop during pop and subsequent cache reuse.
+  # expires: 2027-03-31 id: RUSTSEC-2026-0253 reason: Alloy uses only u64/B256 LRU keys without Drop; the advisory requires a panicking key Drop during pop and subsequent cache reuse.
   "RUSTSEC-2026-0253",
+  # expires: 2027-03-31 id: RUSTSEC-2026-0543 reason: chrono unmaintained notice only; no vulnerability reported; replacing it is a dedicated time-library migration.
+  "RUSTSEC-2026-0543",
+  # expires: 2027-03-31 id: RUSTSEC-2026-0555 reason: chrono-tz unmaintained notice only; no vulnerability reported; needed for America/New_York market windows.
+  "RUSTSEC-2026-0555",
+  # expires: 2027-03-31 id: RUSTSEC-2026-0441 reason: unmaintained pin-utils via wasmtimer, which Alloy uses only on wasm targets; not built for native releases.
+  "RUSTSEC-2026-0441",
+  # expires: 2027-03-31 id: RUSTSEC-2026-0387 reason: crypto-bigint 0.5 via k256/elliptic-curve 0.13 (Alloy signer); fix exists only in 0.7; local timing side channel, no remote observation path.
+  "RUSTSEC-2026-0387",
+  # expires: 2027-03-31 id: RUSTSEC-2026-0459 reason: bundled SQLite in rusqlite 0.31; exposure needs a crafted db and -wal pair from a less trusted party; the runtime opens only its own tracking.db.
+  "RUSTSEC-2026-0459",
 ]
 
 [output]

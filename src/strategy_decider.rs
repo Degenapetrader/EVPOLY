@@ -5,9 +5,7 @@ use chrono::Utc;
 use serde_json::json;
 use tokio::sync::mpsc::Sender;
 
-use crate::config::FeatureEngineV2Config;
 use crate::event_log::log_event;
-use crate::signal_state::SharedSignalState;
 use crate::strategy::{
     default_asset_symbol, default_market_key, SharedStrategyBook, StrategyAction, StrategyDecision,
     Timeframe, STRATEGY_ID_PREMARKET_V1,
@@ -17,14 +15,12 @@ const PREMARKET_TIMEFRAMES_ENV_KEY: &str = "EVPOLY_PREMARKET_TIMEFRAMES";
 
 #[derive(Debug, Clone)]
 pub struct StrategyDeciderConfig {
-    pub features_v2: FeatureEngineV2Config,
     pub enable_premarket: bool,
 }
 
 impl Default for StrategyDeciderConfig {
     fn default() -> Self {
         Self {
-            features_v2: FeatureEngineV2Config::from_env(),
             enable_premarket: env_flag_or("EVPOLY_STRATEGY_PREMARKET_ENABLE", true),
         }
     }
@@ -100,7 +96,6 @@ pub fn premarket_timeframe_enabled(timeframe: Timeframe) -> bool {
 
 pub fn spawn_pre_market_scheduler(
     cfg: StrategyDeciderConfig,
-    _signal_state: SharedSignalState,
     _strategy_book: SharedStrategyBook,
     premarket_tx: Sender<PremarketIntent>,
 ) -> tokio::task::JoinHandle<()> {

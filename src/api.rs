@@ -29,7 +29,7 @@ use alloy::primitives::Address as AlloyAddress;
 use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::Signer as _;
 use alloy::sol_types::{SolCall, SolStruct};
-use chrono::{SecondsFormat, TimeZone, Utc};
+use chrono::{TimeZone, Utc};
 use polymarket_client_sdk_v2::auth::state::Authenticated;
 use polymarket_client_sdk_v2::auth::{Credentials, LocalSigner, Normal};
 use polymarket_client_sdk_v2::clob::types::request::CancelMarketOrderRequest;
@@ -477,7 +477,6 @@ struct LocalOrderPostStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OrderSubmitLane {
     Default,
-    Endgame,
 }
 
 #[derive(Debug, Clone)]
@@ -682,7 +681,6 @@ pub struct PolymarketApi {
     mm_proxy_fallback_max: usize,
     http_read_semaphore: Arc<tokio::sync::Semaphore>,
     order_submit_semaphore: Arc<tokio::sync::Semaphore>,
-    endgame_order_submit_semaphore: Arc<tokio::sync::Semaphore>,
     mm_read_proxy_attempts: AtomicU64,
     mm_read_direct_attempts: AtomicU64,
     mm_read_proxy_successes: AtomicU64,
@@ -979,9 +977,6 @@ impl PolymarketApi {
                 1,
                 128,
             ))),
-            endgame_order_submit_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                Self::env_usize_clamped("EVPOLY_ENDGAME_SUBMIT_LANE_PERMITS", 1, 1, 16),
-            )),
             mm_read_proxy_attempts: AtomicU64::new(0),
             mm_read_direct_attempts: AtomicU64::new(0),
             mm_read_proxy_successes: AtomicU64::new(0),
@@ -2888,120 +2883,6 @@ impl PolymarketApi {
             .round_dp_with_strategy(USDC_SCALE, RoundingStrategy::MidpointAwayFromZero)
     }
 
-    fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-        while b != 0 {
-            let r = a % b;
-            a = b;
-            b = r;
-        }
-        a
-    }
-
-    fn pow10_u128(exp: u32) -> Option<u128> {
-        let mut value = 1_u128;
-        for _ in 0..exp {
-            value = value.checked_mul(10)?;
-        }
-        Some(value)
-    }
-
-    fn immediate_buy_legal_size_step_int(price: Decimal) -> Option<u128> {
-        if price <= Decimal::ZERO {
-            return None;
-        }
-        let normalized = price.normalize();
-        let price_int = u128::try_from(normalized.mantissa()).ok()?;
-        if price_int == 0 {
-            return None;
-        }
-        let required_divisor = Self::pow10_u128(normalized.scale().saturating_add(2))?;
-        let g = Self::gcd_u128(price_int, required_divisor).max(1);
-        Some(required_divisor / g)
-    }
-
-    fn floor_size_to_step(size: Decimal, step_int: u128) -> Decimal {
-        if size <= Decimal::ZERO || step_int == 0 {
-            return Decimal::ZERO;
-        }
-        let mut size_q = size.max(Decimal::ZERO).trunc_with_scale(4);
-        size_q.rescale(4);
-        let size_int = size_q.mantissa();
-        if size_int <= 0 {
-            return Decimal::ZERO;
-        }
-        let Ok(step_i128) = i128::try_from(step_int) else {
-            return Decimal::ZERO;
-        };
-        if step_i128 <= 0 {
-            return Decimal::ZERO;
-        }
-        let adjusted_int = (size_int / step_i128) * step_i128;
-        if adjusted_int <= 0 {
-            return Decimal::ZERO;
-        }
-        Decimal::from_i128_with_scale(adjusted_int, 4).normalize()
-    }
-
-    fn immediate_buy_amounts_within_precision(size: Decimal, price: Decimal) -> bool {
-        const TAKER_MAX_SCALE: u32 = 4;
-        const MAKER_MAX_SCALE: u32 = 2;
-        if size <= Decimal::ZERO || price <= Decimal::ZERO {
-            return false;
-        }
-        let taker = size.normalize();
-        if taker.scale() > TAKER_MAX_SCALE {
-            return false;
-        }
-        let maker = (size * price).normalize();
-        maker.scale() <= MAKER_MAX_SCALE
-    }
-
-    fn validate_immediate_buy_amounts_precision(size: Decimal, price: Decimal) -> Result<()> {
-        if Self::immediate_buy_amounts_within_precision(size, price) {
-            return Ok(());
-        }
-        let taker = size.normalize();
-        let maker = (size * price).normalize();
-        anyhow::bail!(
-            "Invalid immediate BUY amounts after quantization: size={} (scale={}), price={}, maker_notional={} (scale={}); requires taker<=4dp and maker<=2dp",
-            taker,
-            taker.scale(),
-            price.normalize(),
-            maker,
-            maker.scale()
-        );
-    }
-
-    fn quantize_buy_size_for_immediate_tif(size: Decimal, price: Decimal) -> Decimal {
-        if size <= Decimal::ZERO || price <= Decimal::ZERO {
-            return size;
-        }
-        let Some(step_int) = Self::immediate_buy_legal_size_step_int(price) else {
-            return size.trunc_with_scale(4).normalize();
-        };
-        Self::floor_size_to_step(size, step_int)
-    }
-
-    fn should_quantize_buy_size_for_order(
-        side: &Side,
-        order_type: &OrderType,
-        post_only: bool,
-    ) -> bool {
-        matches!(side, &Side::Buy)
-            && !post_only
-            && matches!(order_type, OrderType::FAK | OrderType::FOK)
-    }
-
-    fn should_use_endgame_share_market_builder(
-        submit_lane: OrderSubmitLane,
-        order_type: &OrderType,
-        side: &Side,
-    ) -> bool {
-        submit_lane == OrderSubmitLane::Endgame
-            && matches!(order_type, OrderType::FAK | OrderType::FOK)
-            && matches!(side, Side::Buy)
-    }
-
     fn prewarm_token_cache_max() -> usize {
         std::env::var("EVPOLY_PREWARM_TOKEN_CACHE_MAX")
             .ok()
@@ -4647,309 +4528,6 @@ impl PolymarketApi {
         }
     }
 
-    fn timeframe_seconds_for_proxy_resolution(timeframe: &str) -> Option<u64> {
-        match timeframe.trim().to_ascii_lowercase().as_str() {
-            "5m" => Some(300),
-            "15m" => Some(900),
-            "1h" => Some(3_600),
-            "4h" => Some(14_400),
-            "1d" | "d1" | "24h" | "daily" => Some(86_400),
-            _ => None,
-        }
-    }
-
-    async fn fetch_coinbase_open_close(
-        &self,
-        symbol: &str,
-        timeframe: &str,
-        period_open_ts: u64,
-        period_close_ts: u64,
-    ) -> Result<Option<(f64, f64)>> {
-        let Some(granularity) = Self::coinbase_granularity_for_proxy_resolution(timeframe) else {
-            return Ok(None);
-        };
-
-        let start_iso =
-            Self::coinbase_query_timestamp(period_open_ts).context("invalid coinbase start ts")?;
-        let end_iso =
-            Self::coinbase_query_timestamp(period_close_ts).context("invalid coinbase end ts")?;
-        let product = format!("{}-USD", symbol.trim().to_ascii_uppercase());
-        let url = format!(
-            "https://api.exchange.coinbase.com/products/{}/candles",
-            product
-        );
-        let cache_bust = Utc::now().timestamp_millis().to_string();
-
-        let response = self
-            .client
-            .get(&url)
-            .header(
-                reqwest::header::USER_AGENT,
-                "EVPOLY/1.0 (+https://www.evplus.ai)",
-            )
-            .header(reqwest::header::CACHE_CONTROL, "no-cache")
-            .query(&[
-                ("granularity", granularity.to_string()),
-                ("start", start_iso),
-                ("end", end_iso),
-                ("_", cache_bust),
-            ])
-            .send()
-            .await
-            .with_context(|| format!("coinbase candles request failed product={}", product))?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .context("coinbase candles body read failed")?;
-        if !status.is_success() {
-            anyhow::bail!(
-                "coinbase candles status={} product={} body={}",
-                status,
-                product,
-                body
-            );
-        }
-
-        let rows: Vec<Vec<Value>> = serde_json::from_str(&body)
-            .with_context(|| format!("coinbase candles parse failed body={}", body))?;
-        Ok(Self::coinbase_open_close_from_candle_rows(
-            rows,
-            period_open_ts as i64,
-            period_close_ts as i64,
-        ))
-    }
-
-    fn coinbase_open_close_from_candle_rows(
-        rows: Vec<Vec<Value>>,
-        start_ts: i64,
-        end_ts: i64,
-    ) -> Option<(f64, f64)> {
-        if rows.is_empty() {
-            return None;
-        }
-
-        let mut candles: Vec<(i64, f64, f64)> = Vec::new(); // (open_ts, open, close)
-        for row in rows {
-            if row.len() < 5 {
-                continue;
-            }
-            let open_ts = row.first().and_then(Value::as_i64);
-            let open_px = row.get(3).and_then(Value::as_f64);
-            let close_px = row.get(4).and_then(Value::as_f64);
-            if let (Some(ts), Some(open), Some(close)) = (open_ts, open_px, close_px) {
-                if open.is_finite() && close.is_finite() && open > 0.0 && close > 0.0 {
-                    candles.push((ts, open, close));
-                }
-            }
-        }
-        if candles.is_empty() {
-            return None;
-        }
-        candles.sort_by_key(|row| row.0);
-
-        let mut in_window = candles
-            .into_iter()
-            .filter(|(ts, _, _)| *ts >= start_ts && *ts < end_ts)
-            .collect::<Vec<_>>();
-        if in_window.is_empty() {
-            return None;
-        }
-        in_window.sort_by_key(|row| row.0);
-        let open_px = in_window
-            .iter()
-            .find(|(ts, _, _)| *ts == start_ts)
-            .map(|row| row.1);
-        let close_px = in_window.last().map(|row| row.2);
-        open_px.zip(close_px)
-    }
-
-    fn coinbase_granularity_for_proxy_resolution(timeframe: &str) -> Option<u64> {
-        match timeframe.trim().to_ascii_lowercase().as_str() {
-            "5m" | "15m" | "1h" | "4h" => Some(60),
-            // Daily EVcurve periods are noon-to-noon ET, so compose from 1h buckets
-            // instead of relying on exchange-native daily alignment.
-            "1d" | "d1" | "24h" | "daily" => Some(3_600),
-            _ => None,
-        }
-    }
-
-    fn coinbase_query_timestamp(ts: u64) -> Result<String> {
-        let dt = Utc
-            .timestamp_opt(ts as i64, 0)
-            .single()
-            .ok_or_else(|| anyhow::anyhow!("invalid timestamp"))?;
-        Ok(dt.to_rfc3339_opts(SecondsFormat::Secs, true))
-    }
-
-    fn binance_interval_for_proxy_resolution(
-        symbol: &str,
-        timeframe: &str,
-    ) -> Option<(&'static str, u64)> {
-        let timeframe = timeframe.trim().to_ascii_lowercase();
-        if symbol.trim().eq_ignore_ascii_case("HYPE") {
-            return match timeframe.as_str() {
-                "5m" | "15m" | "1h" | "4h" => Some(("1m", 60)),
-                "1d" | "d1" | "24h" | "daily" => Some(("1h", 3_600)),
-                _ => None,
-            };
-        }
-        match timeframe.as_str() {
-            "5m" | "15m" => Some(("1s", 1)),
-            "1h" | "4h" => Some(("1m", 60)),
-            "1d" | "d1" | "24h" | "daily" => Some(("1h", 3_600)),
-            _ => None,
-        }
-    }
-
-    async fn fetch_binance_open_close(
-        &self,
-        symbol: &str,
-        timeframe: &str,
-        period_open_ts: u64,
-        period_close_ts: u64,
-    ) -> Result<Option<(f64, f64)>> {
-        let Some((interval, interval_secs)) =
-            Self::binance_interval_for_proxy_resolution(symbol, timeframe)
-        else {
-            return Ok(None);
-        };
-        let normalized_symbol = symbol.trim().to_ascii_uppercase();
-        let pair = format!("{}USDT", normalized_symbol);
-        let url = if normalized_symbol == "HYPE" {
-            "https://fapi.binance.com/fapi/v1/klines"
-        } else {
-            "https://api.binance.com/api/v3/klines"
-        };
-        let start_ms = (period_open_ts as i64).saturating_mul(1_000);
-        let end_ms = (period_close_ts as i64).saturating_mul(1_000);
-        let period_secs = period_close_ts.saturating_sub(period_open_ts).max(1);
-        let limit = period_secs
-            .saturating_div(interval_secs.max(1))
-            .saturating_add(2)
-            .clamp(2, 1_000);
-
-        let response = self
-            .client
-            .get(url)
-            .query(&[
-                ("symbol", pair.clone()),
-                ("interval", interval.to_string()),
-                ("startTime", start_ms.to_string()),
-                ("endTime", end_ms.to_string()),
-                ("limit", limit.to_string()),
-            ])
-            .send()
-            .await
-            .with_context(|| format!("binance kline request failed symbol={}", pair))?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .context("binance kline body read failed")?;
-        if !status.is_success() {
-            anyhow::bail!(
-                "binance klines status={} symbol={} body={}",
-                status,
-                pair,
-                body
-            );
-        }
-
-        let rows: Vec<Vec<Value>> = serde_json::from_str(&body)
-            .with_context(|| format!("binance klines parse failed body={}", body))?;
-        Ok(Self::binance_open_close_from_kline_rows(
-            rows, start_ms, end_ms,
-        ))
-    }
-
-    fn binance_open_close_from_kline_rows(
-        rows: Vec<Vec<Value>>,
-        start_ms: i64,
-        end_ms: i64,
-    ) -> Option<(f64, f64)> {
-        if rows.is_empty() {
-            return None;
-        }
-
-        let mut parsed: Vec<(i64, f64, f64)> = Vec::new(); // (open_ms, open, close)
-        for row in rows {
-            if row.len() < 5 {
-                continue;
-            }
-            let open_ms = row.first().and_then(Value::as_i64);
-            let open_px = row
-                .get(1)
-                .and_then(Value::as_str)
-                .and_then(|v| v.parse::<f64>().ok());
-            let close_px = row
-                .get(4)
-                .and_then(Value::as_str)
-                .and_then(|v| v.parse::<f64>().ok());
-            if let (Some(ts), Some(open), Some(close)) = (open_ms, open_px, close_px) {
-                if open.is_finite() && close.is_finite() && open > 0.0 && close > 0.0 {
-                    parsed.push((ts, open, close));
-                }
-            }
-        }
-        if parsed.is_empty() {
-            return None;
-        }
-        parsed.sort_by_key(|row| row.0);
-        let mut in_window = parsed
-            .into_iter()
-            .filter(|(open_ms, _, _)| *open_ms >= start_ms && *open_ms < end_ms)
-            .collect::<Vec<_>>();
-        if in_window.is_empty() {
-            return None;
-        }
-        in_window.sort_by_key(|row| row.0);
-        let open_px = in_window
-            .iter()
-            .find(|(open_ms, _, _)| *open_ms == start_ms)
-            .map(|row| row.1);
-        let close_px = in_window.last().map(|row| row.2);
-        open_px.zip(close_px)
-    }
-
-    pub async fn fetch_coinbase_period_open_price(
-        &self,
-        symbol: &str,
-        timeframe: &str,
-        period_open_ts: u64,
-    ) -> Result<Option<f64>> {
-        let Some(period_secs) = Self::timeframe_seconds_for_proxy_resolution(timeframe) else {
-            return Ok(None);
-        };
-        let period_close_ts = period_open_ts.saturating_add(period_secs);
-        if period_close_ts <= period_open_ts {
-            return Ok(None);
-        }
-        Ok(self
-            .fetch_coinbase_open_close(symbol, timeframe, period_open_ts, period_close_ts)
-            .await?
-            .map(|(open_px, _)| open_px))
-    }
-
-    pub async fn fetch_binance_period_open_price(
-        &self,
-        symbol: &str,
-        timeframe: &str,
-        period_open_ts: u64,
-    ) -> Result<Option<f64>> {
-        let Some(period_secs) = Self::timeframe_seconds_for_proxy_resolution(timeframe) else {
-            return Ok(None);
-        };
-        let period_close_ts = period_open_ts.saturating_add(period_secs);
-        if period_close_ts <= period_open_ts {
-            return Ok(None);
-        }
-        Ok(self
-            .fetch_binance_open_close(symbol, timeframe, period_open_ts, period_close_ts)
-            .await?
-            .map(|(open_px, _)| open_px))
-    }
-
     /// Settlement fallback for crypto Up/Down markets when CLOB winner flags are delayed.
     /// Reads Polymarket's own result for `market_slug` from Gamma (`/events/slug/<slug>`):
     /// the final `outcomePrices` once the market is closed and resolved, otherwise the
@@ -5155,18 +4733,6 @@ impl PolymarketApi {
             order,
             PlaceOrderMetadataPolicy::default().skip_buy_collateral_preflight(),
             OrderSubmitLane::Default,
-        )
-        .await
-    }
-
-    pub async fn place_order_with_timing_cached_metadata_only_endgame(
-        &self,
-        order: &OrderRequest,
-    ) -> Result<(OrderResponse, PlaceOrderTiming)> {
-        self.place_order_with_timing_with_metadata_policy(
-            order,
-            PlaceOrderMetadataPolicy::cached_only().skip_buy_collateral_preflight(),
-            OrderSubmitLane::Endgame,
         )
         .await
     }
@@ -5520,16 +5086,6 @@ impl PolymarketApi {
             .copied()
     }
 
-    pub async fn prewarm_endgame_submit_path(&self, condition_id: &str) -> Result<()> {
-        let condition_id = condition_id.trim();
-        if condition_id.is_empty() {
-            anyhow::bail!("condition_id is required for Endgame submit path prewarm");
-        }
-        let _ = self.get_or_create_clob_client().await?;
-        let _ = self.get_clob_fee_model(condition_id).await?;
-        Ok(())
-    }
-
     async fn tick_metadata_retry_after_ms(&self, token_id: &str) -> Option<i64> {
         let token_retry_after_ms = self
             .tick_metadata_retry_after_ms_by_token
@@ -5674,7 +5230,7 @@ impl PolymarketApi {
         submit_lane: OrderSubmitLane,
     ) -> Result<(OrderResponse, PlaceOrderHandleTiming)> {
         let mut prepared = self
-            .build_and_sign_order_with_handle(handle, order, metadata_policy, submit_lane)
+            .build_and_sign_order_with_handle(handle, order, metadata_policy)
             .await?;
         let post_started = Instant::now();
         let mut post_stats = LocalOrderPostStats::default();
@@ -5714,12 +5270,7 @@ impl PolymarketApi {
                         );
                         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                         prepared = self
-                            .build_and_sign_order_with_handle(
-                                handle,
-                                order,
-                                metadata_policy,
-                                submit_lane,
-                            )
+                            .build_and_sign_order_with_handle(handle, order, metadata_policy)
                             .await
                             .context(
                                 "Failed to rebuild order for local order post rate-limit retry",
@@ -5849,7 +5400,6 @@ impl PolymarketApi {
                     handle,
                     order,
                     PlaceOrderMetadataPolicy::default(),
-                    OrderSubmitLane::Default,
                 )
                 .await?;
             prepared_orders_meta.push((
@@ -6058,19 +5608,12 @@ impl PolymarketApi {
         post_stats: &mut LocalOrderPostStats,
         submit_lane: OrderSubmitLane,
     ) -> Result<polymarket_client_sdk_v2::clob::types::response::PostOrderResponse> {
-        let semaphore = if submit_lane == OrderSubmitLane::Endgame
-            && Self::env_bool("EVPOLY_ENDGAME_SUBMIT_LANE_ENABLE", true)
-        {
-            self.endgame_order_submit_semaphore.clone()
-        } else {
-            self.order_submit_semaphore.clone()
-        };
+        let semaphore = self.order_submit_semaphore.clone();
         let _order_permit = semaphore.acquire_owned().await.map_err(|_| {
             anyhow::anyhow!(
                 "{} order submit concurrency limiter closed",
                 match submit_lane {
                     OrderSubmitLane::Default => "default",
-                    OrderSubmitLane::Endgame => "endgame",
                 }
             )
         })?;
@@ -6113,7 +5656,6 @@ impl PolymarketApi {
         handle: &ClobClientHandle,
         order: &OrderRequest,
         metadata_policy: PlaceOrderMetadataPolicy,
-        submit_lane: OrderSubmitLane,
     ) -> Result<PreparedSignedOrder> {
         let side = match order.side.as_str() {
             "BUY" => Side::Buy,
@@ -6126,7 +5668,7 @@ impl PolymarketApi {
 
         let price = rust_decimal::Decimal::from_str(&order.price)
             .context(format!("Failed to parse price: {}", order.price))?;
-        let mut size = rust_decimal::Decimal::from_str(&order.size)
+        let size = rust_decimal::Decimal::from_str(&order.size)
             .context(format!("Failed to parse size: {}", order.size))?;
 
         if Self::order_submit_verbose_logs() {
@@ -6233,45 +5775,6 @@ impl PolymarketApi {
         let token_id = Self::parse_u256_id(order.token_id.as_str(), "order.token_id")?;
         let token_key = token_id.to_string();
         let requested_size = size;
-        let use_endgame_share_market_builder = Self::should_use_endgame_share_market_builder(
-            submit_lane,
-            &effective_order_type,
-            &side,
-        );
-        if use_endgame_share_market_builder
-            && Self::should_quantize_buy_size_for_order(
-                &side,
-                &effective_order_type,
-                order.post_only.unwrap_or(false),
-            )
-        {
-            let adjusted_size = Self::quantize_buy_size_for_immediate_tif(size, price);
-            if adjusted_size <= Decimal::ZERO {
-                anyhow::bail!(
-                    "Invalid Endgame BUY share size after precision quantization: size={} price={}",
-                    size,
-                    price
-                );
-            }
-            if adjusted_size < size {
-                warn!(
-                    "Quantized Endgame marketable BUY share size for token {} from {} to {} at price {} (tif={}, price_scale={})",
-                    order.token_id,
-                    size,
-                    adjusted_size,
-                    price,
-                    effective_order_type,
-                    price.scale()
-                );
-                size = adjusted_size;
-            }
-            Self::validate_immediate_buy_amounts_precision(size, price).with_context(|| {
-                format!(
-                    "Endgame marketable BUY precision check failed token={} side={} tif={} size={} price={}",
-                    order.token_id, order.side, effective_order_type, size, price
-                )
-            })?;
-        }
         let prewarm_started = Instant::now();
         let prewarm_cache_hit = if metadata_policy.require_cached_order_metadata {
             if !self
@@ -6330,76 +5833,7 @@ impl PolymarketApi {
             .neg_risk;
         let mut build_order_ms = 0_i64;
         let mut sign_ms = 0_i64;
-        let signed_order = if use_endgame_share_market_builder {
-            if matches!(side, Side::Buy) && !metadata_policy.skip_buy_collateral_preflight {
-                let required_usdc = (size * price)
-                    .round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
-                let approval_context = format!(
-                    "{} Endgame BUY order token={} price={} shares={}",
-                    effective_order_type, order.token_id, price, size
-                );
-                if self.is_deposit_wallet_mode() {
-                    self.ensure_buy_collateral_ready(
-                        required_usdc,
-                        approval_context.as_str(),
-                        token_id,
-                    )
-                    .await?;
-                } else {
-                    self.ensure_limit_buy_balance_covers_fee(
-                        handle,
-                        token_id,
-                        price,
-                        required_usdc,
-                    )
-                    .await?;
-                }
-            }
-            let share_amount = Amount::shares(size).context(format!(
-                "Failed to build Endgame BUY share amount (shares={}): token={}",
-                size, order.token_id
-            ))?;
-            let order_builder = handle
-                .client
-                .market_order()
-                .token_id(token_id)
-                .amount(share_amount)
-                .side(side)
-                .order_type(effective_order_type.clone());
-
-            let build_started = Instant::now();
-            let signable = match order_builder.build().await {
-                Ok(signable) => signable,
-                Err(first_err) => {
-                    let first_anyhow = anyhow::anyhow!(first_err.to_string());
-                    if Self::is_rate_limit_error(&first_anyhow) {
-                        let retry_after_ms =
-                            self.set_tick_metadata_backoff(token_key.as_str()).await;
-                        let now_ms = chrono::Utc::now().timestamp_millis();
-                        let remaining_ms = retry_after_ms.saturating_sub(now_ms);
-                        anyhow::bail!(
-                            "tick metadata build rate-limited token={} remaining_ms={} err={}",
-                            order.token_id,
-                            remaining_ms.max(0),
-                            first_anyhow
-                        );
-                    }
-                    anyhow::bail!(
-                        "Failed to build Endgame share-unit market FAK/FOK order with cached metadata only: {}",
-                        first_err
-                    );
-                }
-            };
-            build_order_ms += build_started.elapsed().as_millis() as i64;
-            let sign_started = Instant::now();
-            let signed = handle
-                .client
-                .sign_with_neg_risk(&handle.signer, signable, neg_risk)
-                .await
-                .context("Failed to sign Endgame share-unit market FAK/FOK order")?;
-            sign_ms += sign_started.elapsed().as_millis() as i64;
-            signed
-        } else if matches!(effective_order_type, OrderType::FOK | OrderType::FAK) {
+        let signed_order = if matches!(effective_order_type, OrderType::FOK | OrderType::FAK) {
             // FAK/FOK use market-order builder with explicit price cap.
             // This aligns maker/taker precision with exchange rules for immediate orders.
             let amount = match side {
@@ -10488,75 +9922,6 @@ mod tests {
     use polymarket_client_sdk_v2::clob::types::Order as ClobOrder;
     use std::borrow::Cow;
 
-    fn start_clob_endgame_share_market_test_server(
-        token_id: U256,
-    ) -> (String, std::thread::JoinHandle<()>) {
-        let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("bind endgame share server");
-        let addr = listener.local_addr().expect("endgame share server addr");
-        listener
-            .set_nonblocking(true)
-            .expect("endgame share server nonblocking");
-        let token_id_text = token_id.to_string();
-        let handle = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(10_000);
-            let mut saw_version = false;
-            let mut saw_neg_risk = false;
-            let mut saw_book = false;
-            loop {
-                match listener.accept() {
-                    Ok((mut stream, _addr)) => {
-                        // Accepted sockets inherit the listener's non-blocking mode on Windows;
-                        // read the request in blocking mode so it cannot race the client write.
-                        stream
-                            .set_nonblocking(false)
-                            .expect("endgame share stream blocking");
-                        let mut buf = [0_u8; 2048];
-                        let n = std::io::Read::read(&mut stream, &mut buf)
-                            .expect("read endgame share request");
-                        let request = String::from_utf8_lossy(&buf[..n]);
-                        let body = if request.starts_with("GET /version ") {
-                            saw_version = true;
-                            r#"{"version":2}"#.to_string()
-                        } else if request.starts_with("GET /neg-risk?") {
-                            saw_neg_risk = true;
-                            r#"{"neg_risk":false}"#.to_string()
-                        } else if request.starts_with("GET /book?") {
-                            assert!(
-                                request.contains(format!("token_id={token_id_text}").as_str()),
-                                "unexpected book request: {request}"
-                            );
-                            saw_book = true;
-                            format!(
-                                r#"{{"market":"0xbd31dc8a20211944f6b70f31557f1001557b59905b7738480ca09bd4532f84af","asset_id":"{token_id_text}","timestamp":"1000","bids":[],"asks":[{{"price":"0.89","size":"100"}}],"min_order_size":"5","neg_risk":false,"tick_size":"0.01"}}"#
-                            )
-                        } else {
-                            panic!("unexpected request: {request}");
-                        };
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        std::io::Write::write_all(&mut stream, response.as_bytes())
-                            .expect("write endgame share response");
-                        if saw_version && saw_neg_risk && saw_book {
-                            return;
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        if std::time::Instant::now() >= deadline {
-                            panic!("endgame share server did not receive expected requests");
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Err(err) => panic!("endgame share server accept failed: {err}"),
-                }
-            }
-        });
-        (format!("http://{addr}"), handle)
-    }
-
     #[test]
     fn best_bid_ask_from_orderbook_handles_worst_first_arrays() {
         let orderbook = OrderBook {
@@ -10593,139 +9958,6 @@ mod tests {
         let (best_bid, best_ask) = PolymarketApi::best_bid_ask_from_orderbook(&orderbook);
         assert_eq!(best_bid, Some(rust_decimal::Decimal::new(40, 2)));
         assert_eq!(best_ask, Some(rust_decimal::Decimal::new(55, 2)));
-    }
-
-    #[test]
-    fn binance_proxy_resolution_uses_short_interval_for_endgame_windows() {
-        assert_eq!(
-            PolymarketApi::binance_interval_for_proxy_resolution("ETH", "5m"),
-            Some(("1s", 1))
-        );
-        assert_eq!(
-            PolymarketApi::binance_interval_for_proxy_resolution("ETH", "15m"),
-            Some(("1s", 1))
-        );
-        assert_eq!(
-            PolymarketApi::binance_interval_for_proxy_resolution("ETH", "1h"),
-            Some(("1m", 60))
-        );
-        assert_eq!(
-            PolymarketApi::binance_interval_for_proxy_resolution("ETH", "4h"),
-            Some(("1m", 60))
-        );
-        assert_eq!(
-            PolymarketApi::binance_interval_for_proxy_resolution("ETH", "1d"),
-            Some(("1h", 3_600))
-        );
-    }
-
-    #[test]
-    fn coinbase_proxy_resolution_uses_live_minute_buckets_for_endgame_windows() {
-        assert_eq!(
-            PolymarketApi::coinbase_granularity_for_proxy_resolution("5m"),
-            Some(60)
-        );
-        assert_eq!(
-            PolymarketApi::coinbase_granularity_for_proxy_resolution("15m"),
-            Some(60)
-        );
-        assert_eq!(
-            PolymarketApi::coinbase_granularity_for_proxy_resolution("1h"),
-            Some(60)
-        );
-        assert_eq!(
-            PolymarketApi::coinbase_granularity_for_proxy_resolution("4h"),
-            Some(60)
-        );
-        assert_eq!(
-            PolymarketApi::coinbase_granularity_for_proxy_resolution("1d"),
-            Some(3_600)
-        );
-    }
-
-    #[test]
-    fn coinbase_query_timestamp_uses_utc_z_suffix() {
-        assert_eq!(
-            PolymarketApi::coinbase_query_timestamp(1_781_882_400).unwrap(),
-            "2026-06-19T15:20:00Z"
-        );
-    }
-
-    #[test]
-    fn hype_binance_proxy_resolution_uses_futures_supported_minute_buckets() {
-        assert_eq!(
-            PolymarketApi::binance_interval_for_proxy_resolution("HYPE", "5m"),
-            Some(("1m", 60))
-        );
-        assert_eq!(
-            PolymarketApi::binance_interval_for_proxy_resolution("HYPE", "15m"),
-            Some(("1m", 60))
-        );
-        assert_eq!(
-            PolymarketApi::binance_interval_for_proxy_resolution("HYPE", "1d"),
-            Some(("1h", 3_600))
-        );
-    }
-
-    #[test]
-    fn binance_open_close_excludes_next_period_boundary_candle() {
-        let rows = vec![
-            vec![
-                serde_json::json!(1_000_i64),
-                serde_json::json!("100.0"),
-                Value::Null,
-                Value::Null,
-                serde_json::json!("101.0"),
-            ],
-            vec![
-                serde_json::json!(2_000_i64),
-                serde_json::json!("101.0"),
-                Value::Null,
-                Value::Null,
-                serde_json::json!("102.0"),
-            ],
-            vec![
-                serde_json::json!(3_000_i64),
-                serde_json::json!("999.0"),
-                Value::Null,
-                Value::Null,
-                serde_json::json!("999.0"),
-            ],
-        ];
-
-        let open_close = PolymarketApi::binance_open_close_from_kline_rows(rows, 1_000, 3_000);
-
-        assert_eq!(open_close, Some((100.0, 102.0)));
-    }
-
-    #[test]
-    fn binance_open_close_requires_exact_open_candle() {
-        let rows = vec![vec![
-            serde_json::json!(2_000_i64),
-            serde_json::json!("101.0"),
-            Value::Null,
-            Value::Null,
-            serde_json::json!("102.0"),
-        ]];
-
-        let open_close = PolymarketApi::binance_open_close_from_kline_rows(rows, 1_000, 3_000);
-
-        assert_eq!(open_close, None);
-    }
-
-    #[test]
-    fn coinbase_open_close_requires_exact_open_candle() {
-        let rows = vec![vec![
-            serde_json::json!(2_000_i64),
-            Value::Null,
-            Value::Null,
-            serde_json::json!(101.0),
-            serde_json::json!(102.0),
-        ]];
-
-        let open_close = PolymarketApi::coinbase_open_close_from_candle_rows(rows, 1_000, 3_000);
-
-        assert_eq!(open_close, None);
     }
 
     #[test]
@@ -11356,175 +10588,6 @@ mod tests {
         assert!(!deposit_api.supports_batch_order_posts());
         assert!(proxy_api.supports_batch_order_posts());
         assert!(eoa_api.supports_batch_order_posts());
-    }
-
-    #[test]
-    fn endgame_fak_uses_share_market_builder_only_for_endgame_buy_lane() {
-        assert!(PolymarketApi::should_use_endgame_share_market_builder(
-            OrderSubmitLane::Endgame,
-            &OrderType::FAK,
-            &Side::Buy,
-        ));
-        assert!(PolymarketApi::should_use_endgame_share_market_builder(
-            OrderSubmitLane::Endgame,
-            &OrderType::FOK,
-            &Side::Buy,
-        ));
-        assert!(!PolymarketApi::should_use_endgame_share_market_builder(
-            OrderSubmitLane::Default,
-            &OrderType::FAK,
-            &Side::Buy,
-        ));
-        assert!(!PolymarketApi::should_use_endgame_share_market_builder(
-            OrderSubmitLane::Endgame,
-            &OrderType::GTC,
-            &Side::Buy,
-        ));
-        assert!(!PolymarketApi::should_use_endgame_share_market_builder(
-            OrderSubmitLane::Endgame,
-            &OrderType::FAK,
-            &Side::Sell,
-        ));
-    }
-
-    #[test]
-    fn endgame_share_market_buy_size_does_not_expand_at_low_price() {
-        let size = Decimal::from_str("50").expect("size");
-        let high_price = Decimal::from_str("0.99").expect("high price");
-        let low_price = Decimal::from_str("0.01").expect("low price");
-
-        let high_price_size = PolymarketApi::quantize_buy_size_for_immediate_tif(size, high_price);
-        let low_price_size = PolymarketApi::quantize_buy_size_for_immediate_tif(size, low_price);
-
-        assert_eq!(high_price_size, size);
-        assert_eq!(low_price_size, size);
-        assert_eq!(
-            (high_price_size * high_price)
-                .round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero),
-            Decimal::from_str("49.50").expect("maker high")
-        );
-        assert_eq!(
-            (low_price_size * low_price)
-                .round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero),
-            Decimal::from_str("0.50").expect("maker low")
-        );
-    }
-
-    #[test]
-    fn endgame_share_market_formula_keeps_taker_as_requested_shares() {
-        let size = Decimal::from_str("50").expect("size");
-        let low_price = Decimal::from_str("0.01").expect("price");
-        let maker_usdc = (size * low_price).trunc_with_scale(4);
-        let taker_shares = size;
-
-        assert_eq!(taker_shares, Decimal::from_str("50").expect("taker shares"));
-        assert_eq!(maker_usdc, Decimal::from_str("0.50").expect("maker usdc"));
-        assert!(PolymarketApi::should_use_endgame_share_market_builder(
-            OrderSubmitLane::Endgame,
-            &OrderType::FAK,
-            &Side::Buy,
-        ));
-    }
-
-    #[test]
-    fn default_fak_buy_keeps_market_order_semantics() {
-        let requested_shares = Decimal::from_str("50").expect("size");
-        let limit_price = Decimal::from_str("0.99").expect("price");
-        let requested_usdc_notional = (requested_shares * limit_price)
-            .round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
-
-        assert_eq!(
-            requested_usdc_notional,
-            Decimal::from_str("49.50").expect("usdc")
-        );
-        assert!(!PolymarketApi::should_use_endgame_share_market_builder(
-            OrderSubmitLane::Default,
-            &OrderType::FAK,
-            &Side::Buy,
-        ));
-    }
-
-    #[test]
-    fn endgame_share_market_buy_quantizes_without_usdc_reinterpreting_size() {
-        let price = Decimal::from_str("0.99").expect("price");
-        let size = Decimal::from_str("73.88").expect("size");
-        let adjusted = PolymarketApi::quantize_buy_size_for_immediate_tif(size, price);
-
-        assert_eq!(adjusted, Decimal::from_str("73").expect("adjusted"));
-        assert!(PolymarketApi::immediate_buy_amounts_within_precision(
-            adjusted, price
-        ));
-        assert!(!PolymarketApi::immediate_buy_amounts_within_precision(
-            size, price
-        ));
-    }
-
-    #[test]
-    fn endgame_lane_signs_fak_buy_as_share_sized_market_order() {
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        rt.block_on(async {
-            let token_id = U256::from(123_456_u64);
-            let (clob_host, endgame_share_server) =
-                start_clob_endgame_share_market_test_server(token_id);
-            let signer = PrivateKeySigner::from_str(
-                "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-            )
-            .expect("test signer")
-            .with_chain_id(Some(POLYGON));
-            let client = ClobClient::new(clob_host.as_str(), ClobConfig::default())
-                .expect("client")
-                .authentication_builder(&signer)
-                .credentials(Credentials::new(Uuid::nil(), String::new(), String::new()))
-                .authenticate()
-                .await
-                .expect("authenticate");
-            client.set_tick_size(
-                token_id,
-                polymarket_client_sdk_v2::clob::types::TickSize::Hundredth,
-            );
-            let handle = ClobClientHandle { client, signer };
-            let api = PolymarketApi::new(
-                "https://gamma-api.polymarket.com".to_string(),
-                clob_host,
-                None,
-                None,
-                None,
-                None,
-                Some(0),
-            );
-            api.prewarmed_order_metadata
-                .lock()
-                .await
-                .insert(token_id.to_string());
-            let order = OrderRequest {
-                token_id: token_id.to_string(),
-                side: "BUY".to_string(),
-                size: "68".to_string(),
-                price: "0.99".to_string(),
-                order_type: "FAK".to_string(),
-                expiration_ts: None,
-                post_only: None,
-            };
-
-            let prepared = api
-                .build_and_sign_order_with_handle(
-                    &handle,
-                    &order,
-                    PlaceOrderMetadataPolicy::cached_only().skip_buy_collateral_preflight(),
-                    OrderSubmitLane::Endgame,
-                )
-                .await
-                .expect("build signed order");
-            endgame_share_server.join().expect("endgame share server");
-
-            let signed = prepared.signed_order.v2();
-            assert_eq!(prepared.size, "68");
-            assert_eq!(prepared.effective_order_type, "FAK");
-            assert_eq!(prepared.signed_order.order_type, OrderType::FAK);
-            assert_eq!(signed.order.side, Side::Buy as u8);
-            assert_eq!(signed.order.makerAmount, U256::from(60_520_000_u64));
-            assert_eq!(signed.order.takerAmount, U256::from(68_000_000_u64));
-        });
     }
 
     #[test]

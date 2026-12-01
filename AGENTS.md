@@ -12,11 +12,10 @@
 
 Strategies include (minimum):
 - `premarket_v1`
-- `endgame_sweep_v1`
-- `evcurve_v1`
-- `sessionband_v1`
 - `evsnipe_v1`
 - `mm_sport_v1`
+
+Endgame (`endgame_sweep_v1`), EVCurve (`evcurve_v1`) and SessionBand (`sessionband_v1`) were removed in 2.7.0. Their strategy ids stay in `src/strategy.rs` only so old `tracking.db` rows and reports keep their labels, and `ensure_strategy_entry_enabled` refuses new entries for them.
 
 ## Details: Low-Level AI Operating Guide
 
@@ -29,28 +28,23 @@ Strategies include (minimum):
 - Main runtime: `src/main.rs`
 - Premarket scheduler: `src/strategy_decider.rs`
 - Strategy configs:
-  - `src/config.rs` (endgame/global)
-  - `src/evcurve.rs`
-  - `src/sessionband.rs`
+  - `src/config.rs` (global)
   - `src/evsnipe.rs`
   - `src/mm/mod.rs`
 - Shared sizing policy: `src/size_policy.rs`
 - Manual HTTP API: `src/bin/manual_bot.rs`
-- Alpha service binary: `src/bin/alpha_service.rs`
 - Env templates: `.env.example`, `.env.full.example`
 - Strategy behavior history: `strategy-changelog.md`
 
 ### 3) Current Runtime Defaults
 - Strategy toggles:
-  - ON: premarket, endgame, evcurve, sessionband, evsnipe
+  - ON: premarket, evsnipe
   - OFF: mm_sport
 - Default symbols:
   - premarket: `BTC, ETH, SOL, XRP`
-  - evcurve/sessionband: `BTC, ETH, SOL, XRP`
-  - endgame/evsnipe: `BTC, ETH, SOL, XRP, DOGE, BNB, HYPE`
+  - evsnipe: `BTC, ETH, SOL, XRP, DOGE, BNB, HYPE`
 
 ### 4) Known Combo Constraints
-- `endgame_sweep_v1` and `sessionband_v1` are both late-window close strategies; review sizing before running both heavy.
 - `mm_sport_v1` should not be combined with heavy directional profiles until risk sizing is reviewed.
 - See `docs/strategy_combos.md`.
 
@@ -58,26 +52,16 @@ Strategies include (minimum):
 - Use `./ev` for runtime lifecycle (`start/restart/stop/status/logs/autorestart`) and do not run the live main bot using direct `cargo run`.
 
 ### 5) Remote Dependency Facts
-- Shared timeframe discovery: remote-first with local fallback.
-- EVSnipe discovery: remote-first (alpha host failover) with local fallback.
-- Premarket alpha:
-  - remote ladder selection at scheduled pre-open intent time,
-  - local bot sends base ladder prices and alpha returns an aligned shifted ladder,
-  - unavailable/invalid alpha ladder fail-closed skips that asset intent.
-- Endgame/EVcurve alpha:
-  - remote decision path,
-  - unavailable/invalid responses skip decision (strategy-specific skip behavior).
-- SessionBand alpha:
-  - remote decision path at tau checkpoints,
-  - local runtime owns market discovery, base anchoring, sizing, caps, and order placement,
-  - unavailable/invalid responses skip decision.
+- There is no remote alpha service: the `alpha_service` binary and every `EVPOLY_ALPHA_*` / remote alpha token were removed.
+- Shared timeframe discovery: local, straight from Polymarket Gamma.
+- EVSnipe discovery: local Gamma `hit-price` discovery; triggers come from its own Binance feed.
+- Premarket: local deterministic ladder at the scheduled pre-open intent time.
 - MM Sport:
-  - remote alpha owns low-depth skip decisions,
+  - the remote low-depth skip alpha is hard-disabled,
   - local runtime owns quote placement and inventory handling.
 - Setup Doctor:
   - command: `python3 scripts/setup_doctor.py --env-file .env`
-  - checks wallet fields, alpha self-onboarding posture, and relayer manual fields
-  - treats blank per-strategy remote tokens as acceptable when `EVPOLY_ALPHA_KEY` is present or `EVPOLY_ALPHA_AUTO_ONBOARD=true`
+  - checks wallet fields and relayer manual fields
   - reports relayer fields as manual `needs_you` items and does not fake-generate them
   - is advisory only and should not be treated as a runtime gate
 

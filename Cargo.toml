@@ -12,11 +12,6 @@ path = "src/main.rs"
 test = false
 
 [[bin]]
-name = "test_predict_fun"
-path = "src/bin/test_predict_fun.rs"
-test = false
-
-[[bin]]
 name = "test_sell"
 path = "src/bin/test_sell.rs"
 test = false
@@ -47,28 +42,8 @@ path = "src/bin/test_relayer_key.rs"
 test = false
 
 [[bin]]
-name = "main_dual_limit_045"
-path = "src/bin/main_dual_limit_045.rs"
-test = false
-
-[[bin]]
-name = "polymarket-arbitrage-bot-limit"
-path = "src/bin/main_limit.rs"
-test = false
-
-[[bin]]
-name = "price_monitor"
-path = "src/bin/main_price_monitor.rs"
-test = false
-
-[[bin]]
 name = "manual_bot"
 path = "src/bin/manual_bot.rs"
-test = false
-
-[[bin]]
-name = "alpha_service"
-path = "src/bin/alpha_service.rs"
 test = false
 
 [[bin]]

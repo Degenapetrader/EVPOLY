@@ -38,6 +38,18 @@ import {
   type BotConfig,
   type Profile,
 } from "../lib/tauri-commands";
+import {
+  approvalsGuidance,
+  DEFAULT_SIGNATURE_TYPE,
+  RELAYER_API_KEYS_URL,
+  RELAYER_GUIDANCE,
+  WALLET_TYPE_OPTIONS,
+  checkWalletAddressInput,
+  isSmartWallet,
+  walletAddressLabel,
+  walletTypeGuide,
+  walletTypeLabel,
+} from "../lib/wallet-setup";
 
 type SettingsTab = "setup" | "profiles" | "security" | "diagnostics";
 const TAB_LABELS: Record<SettingsTab, string> = {
@@ -80,30 +92,27 @@ function getErrorText(err: unknown, fallback: string): string {
   return fallback;
 }
 
-function walletModeLabel(sigType: number): string {
-  if (sigType === 1) return "Proxy Wallet";
-  if (sigType === 2) return "Safe Wallet";
-  if (sigType === 3) return "Deposit Wallet";
-  return "EOA";
+function WalletTypeGuidance({ sigType }: { sigType: number }) {
+  const guide = walletTypeGuide(sigType);
+  return (
+    <div className="metric-detail space-y-1">
+      <div>{guide.summary}</div>
+      <div>
+        <span className="text-[var(--text-primary)]">Address: </span>
+        {guide.address}
+      </div>
+      <div>
+        <span className="text-[var(--text-primary)]">Private key: </span>
+        {guide.key}
+      </div>
+    </div>
+  );
 }
 
-function walletModeHelp(sigType: number): string {
-  if (sigType === 1) return "Use this if you signed up for Polymarket with email.";
-  if (sigType === 2) return "Use this if you signed up for Polymarket with a Web3 wallet.";
-  if (sigType === 3) return "Use this for new API users with a deployed deposit wallet.";
-  return "Use this if you want to pay gas fees yourself.";
-}
-
-const WALLET_MODE_OPTIONS = [
-  { value: 1, label: "Proxy Wallet" },
-  { value: 2, label: "Safe Wallet" },
-  { value: 3, label: "Deposit Wallet" },
-  { value: 0, label: "EOA" },
-] as const;
-
-function funderAddressLabel(sigType: number): string {
-  if (sigType === 3) return "Deposit Wallet Address";
-  return "Proxy Wallet Address";
+function WalletAddressHint({ value }: { value: string }) {
+  const check = checkWalletAddressInput(value);
+  if (check.state !== "invalid") return null;
+  return <div className="mt-1 text-xs text-[var(--red)]">{check.message}</div>;
 }
 
 function activeFunderAddress(config: BotConfig): string {
@@ -124,7 +133,7 @@ function WalletModeSelector({
 }) {
   return (
     <div className="segmented-control" role="radiogroup" aria-label="Wallet Mode">
-      {WALLET_MODE_OPTIONS.map((option) => {
+      {WALLET_TYPE_OPTIONS.map((option) => {
         const active = option.value === value;
         return (
           <button
@@ -213,7 +222,7 @@ export function Config() {
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [walletProfileMessage, setWalletProfileMessage] = useState<string | null>(null);
   const [importPrivateKey, setImportPrivateKey] = useState("");
-  const [importSigType, setImportSigType] = useState("2");
+  const [importSigType, setImportSigType] = useState(String(DEFAULT_SIGNATURE_TYPE));
   const [importDepositWallet, setImportDepositWallet] = useState("");
   const [importLoading, setImportLoading] = useState(false);
   const [showImportPrivateKey, setShowImportPrivateKey] = useState(false);
@@ -233,7 +242,7 @@ export function Config() {
   const [importData, setImportData] = useState("");
   const [createName, setCreateName] = useState("New Profile");
   const [createProxy, setCreateProxy] = useState("");
-  const [createSigType, setCreateSigType] = useState("1");
+  const [createSigType, setCreateSigType] = useState(String(DEFAULT_SIGNATURE_TYPE));
   const [dataDir, setDataDir] = useState<string>("");
   const [savedSnapshot, setSavedSnapshot] = useState<string>(JSON.stringify(DEFAULT_CONFIG));
 
@@ -278,7 +287,11 @@ export function Config() {
     [walletSyncStatus?.last_result]
   );
   const activeWalletAddress = activeFunderAddress(config);
-  const depositAddressLookupWallet = (activeWalletAddress || config.eoa_wallet).trim();
+  // Bridge deposits must credit the wallet the bot trades from. For smart wallets
+  // that is the saved wallet address, never the signer (EOA) address.
+  const depositAddressLookupWallet = (
+    config.sig_type === 0 ? config.eoa_wallet : activeWalletAddress
+  ).trim();
   const depositAddressLookupReady = /^0x[a-fA-F0-9]{40}$/.test(depositAddressLookupWallet);
   const depositWalletMode = config.sig_type === 3;
 
@@ -476,12 +489,18 @@ export function Config() {
       return;
     }
 
+    const depositCheck = checkWalletAddressInput(importDepositWallet);
+    if (signatureType === 3 && depositCheck.state === "invalid") {
+      setWalletProfileMessage(depositCheck.message);
+      return;
+    }
+
     setImportLoading(true);
     setWalletProfileMessage(null);
     setSaveMessage(null);
     try {
       const funders = await derivePolymarketFunderAddresses(privateKey);
-      const depositWallet = signatureType === 3 ? importDepositWallet.trim() : "";
+      const depositWallet = signatureType === 3 ? depositCheck.value : "";
       const proxyWallet =
         signatureType === 0
           ? ""
@@ -495,7 +514,9 @@ export function Config() {
         return;
       }
       if (signatureType === 3 && !depositWallet) {
-        setWalletProfileMessage("Enter the deployed deposit wallet address.");
+        setWalletProfileMessage(
+          "Enter your deposit wallet address (polymarket.com profile menu)."
+        );
         return;
       }
       const profileName = importedProfileName(funders.eoa_wallet, profiles);
@@ -570,7 +591,9 @@ export function Config() {
   };
 
   const depositAddressFooter = !depositAddressLookupReady
-    ? "Enter the active wallet address to show official Polymarket deposit addresses."
+    ? config.sig_type === 0
+      ? "Save the private key to show official Polymarket deposit addresses."
+      : `Enter your ${walletAddressLabel(config.sig_type).toLowerCase()} to show official Polymarket deposit addresses.`
     : depositAddressLoading
     ? "Loading official Polymarket deposit addresses."
     : depositAddressError
@@ -642,28 +665,50 @@ export function Config() {
                 {depositWalletMode && credentialsReady
                   ? "Runtime verifies Deposit Wallet collateral balance and allowance before each BUY order."
                   : onboardingReady
-                  ? "This profile is ready to trade. Save changes any time you update the private key, wallet address, or relayer fields."
-                  : "Set the wallet mode, private key, and wallet address when needed. Save validates the wallet locally. Polymarket relayer credentials are only used for supported gasless wallet operations."}
+                  ? "This profile is ready to trade. Save changes any time you update the private key, wallet address, or relayer fields. Run Doctor on Home to check approvals."
+                  : "Pick your wallet type, then add the private key and wallet address. Save validates the wallet locally. EVPoly cannot create wallets; it imports an existing Polymarket account."}
               </div>
             </div>
 
             <div className="page-split xl:grid-cols-[minmax(0,1.2fr)_minmax(20rem,0.8fr)]">
               <SectionPanel
                 title="Wallet Setup"
-                subtitle="Set the wallet mode, keys, and relayer fields the runtime needs before saving setup."
+                subtitle="Your wallet type, wallet address, private key and relayer key. Everything stays encrypted on this device."
               >
                 <div className="grid gap-4 xl:grid-cols-2">
-                  <Field
-                    label={funderAddressLabel(config.sig_type)}
-                    value={config.sig_type === 3 ? config.deposit_wallet : config.proxy_wallet}
-                    onChange={(value) =>
-                      setConfig((current) =>
-                        current.sig_type === 3
-                          ? { ...current, deposit_wallet: value }
-                          : { ...current, proxy_wallet: value }
-                      )
-                    }
-                  />
+                  <div className="xl:col-span-2">
+                    <label className="field-label">Wallet Type</label>
+                    <WalletModeSelector
+                      value={config.sig_type}
+                      onChange={(value) =>
+                        setConfig((current) => ({
+                          ...current,
+                          sig_type: value,
+                        }))
+                      }
+                    />
+                    <WalletTypeGuidance sigType={config.sig_type} />
+                  </div>
+
+                  {config.sig_type !== 0 ? (
+                    <div className="xl:col-span-2">
+                      <Field
+                        label={walletAddressLabel(config.sig_type)}
+                        value={config.sig_type === 3 ? config.deposit_wallet : config.proxy_wallet}
+                        placeholder="0x..."
+                        onChange={(value) =>
+                          setConfig((current) =>
+                            current.sig_type === 3
+                              ? { ...current, deposit_wallet: value }
+                              : { ...current, proxy_wallet: value }
+                          )
+                        }
+                      />
+                      <WalletAddressHint
+                        value={config.sig_type === 3 ? config.deposit_wallet : config.proxy_wallet}
+                      />
+                    </div>
+                  ) : null}
 
                   <div className="xl:col-span-2">
                     <label className="field-label">Private Key</label>
@@ -689,38 +734,44 @@ export function Config() {
                     </div>
                   </div>
 
-                  <div>
-                    <label className="field-label">Wallet Mode</label>
-                    <WalletModeSelector
-                      value={config.sig_type}
-                      onChange={(value) =>
-                        setConfig((current) => ({
-                          ...current,
-                          sig_type: value,
-                        }))
-                      }
-                    />
-                    <div className="metric-detail">{walletModeHelp(config.sig_type)}</div>
+                  {isSmartWallet(config.sig_type) ? (
+                    <>
+                      <Field
+                        label="Relayer API Key"
+                        value={config.relayer_api_key}
+                        onChange={(value) =>
+                          setConfig((current) => ({ ...current, relayer_api_key: value }))
+                        }
+                      />
+
+                      <Field
+                        label="Relayer API Key Address (Signer Address)"
+                        value={config.relayer_api_key_address}
+                        placeholder="0x..."
+                        onChange={(value) =>
+                          setConfig((current) => ({
+                            ...current,
+                            relayer_api_key_address: value,
+                          }))
+                        }
+                      />
+
+                      <div className="metric-detail xl:col-span-2">
+                        {RELAYER_GUIDANCE}{" "}
+                        <button
+                          type="button"
+                          onClick={() => void open(RELAYER_API_KEYS_URL)}
+                          className="underline"
+                        >
+                          Open API Keys
+                        </button>
+                      </div>
+                    </>
+                  ) : null}
+
+                  <div className="metric-detail xl:col-span-2">
+                    {approvalsGuidance(config.sig_type)}
                   </div>
-
-                  <Field
-                    label="Relayer API Key"
-                    value={config.relayer_api_key}
-                    onChange={(value) =>
-                      setConfig((current) => ({ ...current, relayer_api_key: value }))
-                    }
-                  />
-
-                  <Field
-                    label="Relayer API Key Address"
-                    value={config.relayer_api_key_address}
-                    onChange={(value) =>
-                      setConfig((current) => ({
-                        ...current,
-                        relayer_api_key_address: value,
-                      }))
-                    }
-                  />
                 </div>
 
                 <div className="mt-6 flex flex-wrap gap-3">
@@ -836,25 +887,29 @@ export function Config() {
                           </div>
                         </div>
                         <div>
-                          <label className="field-label">Wallet Mode</label>
+                          <label className="field-label">Wallet Type</label>
                           <WalletModeSelector
                             value={Number(importSigType)}
                             onChange={(value) => setImportSigType(String(value))}
                           />
+                          <WalletTypeGuidance sigType={Number(importSigType)} />
                         </div>
                         {Number(importSigType) === 3 ? (
-                          <Field
-                            label="Deposit Wallet Address"
-                            value={importDepositWallet}
-                            onChange={setImportDepositWallet}
-                            placeholder="0x..."
-                          />
+                          <div>
+                            <Field
+                              label="Deposit Wallet Address"
+                              value={importDepositWallet}
+                              onChange={setImportDepositWallet}
+                              placeholder="0x..."
+                            />
+                            <WalletAddressHint value={importDepositWallet} />
+                          </div>
                         ) : null}
                         {Number(importSigType) !== 0 ? (
                           <div className="rounded-[20px] border border-[var(--border)] bg-[rgba(16,22,31,0.72)] px-4 py-3 text-sm leading-6 text-[var(--text-secondary)]">
                             {Number(importSigType) === 3
-                              ? "Deposit wallet address must already be deployed, funded, and approved before live trading."
-                              : "Proxy/Safe funder address is derived locally during import."}
+                              ? "Use the wallet you already trade with on polymarket.com and fund it there. The bot sets missing approvals itself when it starts."
+                              : "The Proxy/Safe wallet address is filled in from the private key during import."}
                           </div>
                         ) : null}
                         <button
@@ -904,7 +959,7 @@ export function Config() {
                             <InfoPill tone={isActive ? "success" : "neutral"}>
                               {isActive ? "Active" : "Available"}
                             </InfoPill>
-                            <InfoPill>{walletModeLabel(profile.signature_type)}</InfoPill>
+                            <InfoPill>{walletTypeLabel(profile.signature_type)}</InfoPill>
                           </div>
                         </div>
 
@@ -929,15 +984,21 @@ export function Config() {
             >
               <div className="space-y-4">
                 <Field label="Profile name" value={createName} onChange={setCreateName} />
-                <Field
-                  label={funderAddressLabel(Number(createSigType))}
-                  value={createProxy}
-                  onChange={setCreateProxy}
-                />
+                {Number(createSigType) !== 0 ? (
+                  <div>
+                    <Field
+                      label={walletAddressLabel(Number(createSigType))}
+                      value={createProxy}
+                      onChange={setCreateProxy}
+                      placeholder="0x..."
+                    />
+                    <WalletAddressHint value={createProxy} />
+                  </div>
+                ) : null}
                 <div className="text-sm leading-6 text-[var(--text-secondary)]">
-                  {Number(createSigType) === 3
-                    ? "Use a deployed deposit wallet address for new API user profiles."
-                    : "EOA address is derived locally from the private key."}
+                  {Number(createSigType) === 0
+                    ? "The EOA address is derived locally from the private key you add in Setup."
+                    : "Add the private key in Setup after creating the profile."}
                 </div>
                 <div className="rounded-[20px] border border-[var(--border)] bg-[rgba(16,22,31,0.72)] px-4 py-4 text-sm leading-6 text-[var(--text-secondary)]">
                   <div className="text-sm font-semibold text-[var(--text-primary)]">
@@ -964,7 +1025,7 @@ export function Config() {
                 </div>
 
                 <div>
-                  <label className="field-label">Wallet Mode</label>
+                  <label className="field-label">Wallet Type</label>
                   <WalletModeSelector
                     value={Number(createSigType)}
                     onChange={(value) => setCreateSigType(String(value))}

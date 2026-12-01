@@ -1,5 +1,6 @@
 import { InfoPill } from "./InfoPill";
 import type { SetupDoctorResult } from "../lib/tauri-commands";
+import { walletCheckView } from "../lib/wallet-check";
 
 function doctorTone(status: SetupDoctorResult["status"]): "success" | "warning" | "danger" | "accent" {
   if (status === "ready" || status === "fixed") return "success";
@@ -17,6 +18,7 @@ function doctorBadge(status: SetupDoctorResult["status"]): string {
 function itemTone(status: string): "success" | "warning" | "danger" | "accent" {
   if (status === "ok" || status === "fixed") return "success";
   if (status === "missing_user" || status === "missing_generated") return "warning";
+  if (status === "skipped") return "accent";
   return "danger";
 }
 
@@ -25,6 +27,7 @@ function itemLabel(status: string): string {
   if (status === "fixed") return "Fixed";
   if (status === "missing_user") return "Need Input";
   if (status === "missing_generated") return "Can Fix";
+  if (status === "skipped") return "Skipped";
   return "Failed";
 }
 
@@ -38,6 +41,7 @@ export function SetupDoctorDialog({
   onOpenSetup: () => void;
 }) {
   if (!result) return null;
+  const walletCheck = result.wallet_check ? walletCheckView(result.wallet_check) : null;
 
   return (
     <div className="fixed inset-0 z-50 bg-[rgba(5,8,12,0.72)] backdrop-blur-sm">
@@ -83,6 +87,30 @@ export function SetupDoctorDialog({
                   </div>
                 </div>
               </div>
+
+              {result.wallet_check && walletCheck ? (
+                <div className="mt-6 rounded-[20px] border border-[var(--border)] bg-[rgba(16,22,31,0.72)] px-4 py-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="text-xs uppercase tracking-[0.12em] text-[var(--text-muted)]">
+                      Wallet check
+                    </div>
+                    <InfoPill tone={walletCheck.tone}>{walletCheck.badge}</InfoPill>
+                  </div>
+                  <p className="mt-3 text-sm leading-6 text-[var(--text-secondary)]">
+                    {result.wallet_check.message}
+                  </p>
+                  {walletCheck.facts.length ? (
+                    <div className="mt-3 diagnostics-summary">
+                      {walletCheck.facts.map((fact) => (
+                        <div key={fact.label} className="diagnostics-summary__item">
+                          <div className="diagnostics-summary__label">{fact.label}</div>
+                          <div className="diagnostics-summary__value">{fact.value}</div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
 
               <div className="mt-6 flex flex-wrap gap-3">
                 {result.popup?.cta_target === "setup" ? (

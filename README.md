@@ -10,9 +10,20 @@ Cross-platform desktop app for the EVPoly trading bot. Built with Tauri v2 + Rea
 
 ## Local wallet setup
 
-Import an existing signer private key and preserve its matching wallet mode and funder address. Alpha services, EVPOLY AWS onboarding/signing and the Magic/api-web wallet bridge are no longer used. Gasless Proxy/Safe approvals, merge and redeem require your own Polymarket `RELAYER_API_KEY` and `RELAYER_API_KEY_ADDRESS`. CLOB trading credentials are derived locally.
+EVPoly never creates wallets. Import the private key of an existing Polymarket account and pick its wallet type:
 
-Endgame and EVCurve are retired, including saved profiles; SessionBand remains disabled. Premarket, Hit-only EVSnipe and MM 2.0 remain available. Builder attribution and license are unchanged.
+- **Deposit Wallet** (default for new profiles; Polymarket's default since May 2026): paste the wallet address from the profile menu on polymarket.com. Any letter case works; it is saved in checksum form and passed to the runtime as `POLY_DEPOSIT_WALLET_ADDRESS` with `POLY_SIGNATURE_TYPE=3`.
+- **Proxy Wallet** (older email/Google accounts) and **Safe Wallet** (older browser-wallet accounts): the wallet address is filled in from the private key on import.
+- **EOA**: trades from the key's own address.
+
+Existing profiles keep their saved wallet type. The bot sets any missing trading approvals itself when it starts (runtime `EVPOLY_AUTO_APPROVE`, default on; the app has no switch for it):
+
+- Smart wallets (Deposit, Proxy, Safe) send them through the gasless Polymarket relayer and need your own `RELAYER_API_KEY` and `RELAYER_API_KEY_ADDRESS` (polymarket.com -> Settings -> API Keys). The same key covers automatic redeem, merge and wrap. Placing orders does not need it.
+- An EOA sends them from its own address and needs a little POL for gas.
+
+CLOB trading credentials are derived locally. Alpha services, EVPOLY AWS onboarding/signing and the Magic/api-web wallet bridge are no longer used.
+
+Premarket, Hit-only EVSnipe and MM 2.0 (off by default) are the available strategies. Endgame, EVCurve, SessionBand and MM Rewards are retired and no longer appear in the app; saved profiles keep them off. Builder attribution and license are unchanged.
 
 ## Setup Doctor
 
@@ -21,7 +32,9 @@ Use the `Doctor` button on Home when a profile looks incomplete or wallet detail
 Setup Doctor:
 - checks the baseline setup fields a healthy EVPoly profile should have,
 - validates the imported private key and derives wallet identity locally,
+- checks the wallet address for the selected wallet type (present, valid, checksum form),
 - reports manual-only items like relayer credentials as `needs_you`,
+- while the bot is stopped, runs the bundled runtime's `--wallet-check` (no orders, no transactions) and shows ready, setup incomplete (for example missing approvals, which the bot sets itself when it starts) or error; while the bot runs it shows a short note instead of starting a second runtime,
 - never blocks the bot from running.
 
 See [docs/setup_doctor.md](./docs/setup_doctor.md) for user guidance and AI-helper notes.

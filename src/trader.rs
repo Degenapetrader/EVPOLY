@@ -934,7 +934,7 @@ impl Trader {
 
         let positions = match tokio::time::timeout(
             tokio::time::Duration::from_millis(Self::premarket_tp_api_timeout_ms()),
-            api.get_wallet_positions_live(None),
+            api.get_wallet_positions_for_condition(None, trade.condition_id.as_str()),
         )
         .await
         {
@@ -4761,9 +4761,29 @@ impl Trader {
         drop(pending);
     }
 
-    /// Sync pending trades with actual portfolio balance
-    /// Checks if tokens are still in portfolio - if balance is 0, mark as sold (already redeemed)
-    /// This prevents the bot from trying to redeem already-redeemed tokens
+    fn keep_zero_balance_for_settlement(
+        trade: &PendingTrade,
+        now: u64,
+        epsilon: f64,
+        db: Option<&TrackingDb>,
+    ) -> bool {
+        if now < Self::market_end_timestamp(trade) {
+            return false;
+        }
+        !db.is_some_and(|db| {
+            matches!(
+                db.position_open_basis_for_scope(
+                    &trade.strategy_id,
+                    &trade.source_timeframe,
+                    trade.market_timestamp,
+                    &trade.token_id,
+                ),
+                Ok(Some((units, _, _))) if units <= epsilon
+            )
+        })
+    }
+
+    /// Sync pending trades with wallet balances, retaining ended positions for settlement.
     pub async fn sync_trades_with_portfolio(&self) -> Result<()> {
         let mut pending_trades: Vec<(String, PendingTrade)> = {
             let pending = self.pending_trades.lock().await;
@@ -4830,7 +4850,14 @@ impl Trader {
 
                     let epsilon = Self::redemption_balance_epsilon_shares();
                     if balance_f64 <= epsilon {
-                        // Tiny residual balances can persist after prior redemptions; treat them as closed.
+                        if Self::keep_zero_balance_for_settlement(
+                            &trade,
+                            chrono::Utc::now().timestamp().max(0) as u64,
+                            epsilon,
+                            self.tracking_db.as_deref(),
+                        ) {
+                            continue;
+                        }
                         crate::log_println!("   ✅ Trade {}: Token balance {:.6} <= epsilon {:.6} - already redeemed, marking as sold",
                             &trade.token_id[..16], balance_f64, epsilon);
 
@@ -7622,7 +7649,10 @@ impl Trader {
 
             // Only check trades that have limit sell orders placed
             // This includes both regular limit sell orders and opposite token limit sell orders
-            if !trade.limit_sell_orders_placed {
+            let market_end = Self::market_end_timestamp(&trade);
+            if !trade.limit_sell_orders_placed
+                || chrono::Utc::now().timestamp().max(0) as u64 >= market_end
+            {
                 continue;
             }
 
@@ -7641,6 +7671,10 @@ impl Trader {
 
             // If balance dropped to 0 (or near 0), a sell order filled
             if last_balance > 0.000001 && current_balance < 0.000001 {
+                // The market may have closed during the balance read.
+                if chrono::Utc::now().timestamp().max(0) as u64 >= market_end {
+                    continue;
+                }
                 // Determine if this is an opposite token trade
                 let is_opposite_token = key.contains("_opposite_");
                 let trade_description = if is_opposite_token {
@@ -12930,6 +12964,7 @@ impl Trader {
             }
         }
 
+        let mut auto_redeemer_pending_reason = None;
         for (key, trade) in pending_trades {
             // Skip if already sold
             if trade.sold {
@@ -12977,7 +13012,18 @@ impl Trader {
                 }
             };
             let balance_zero = live_balance_shares <= Self::redemption_balance_epsilon_shares();
-            if balance_zero && !self.pending_trade_was_held(&trade) {
+            let never_held = balance_zero
+                && match self.pending_trade_was_held(&trade) {
+                    Ok(held) => !held,
+                    Err(e) => {
+                        warn!(
+                            "Failed to check entry fills for token {}: {}; deferring settlement",
+                            trade.token_id, e
+                        );
+                        continue;
+                    }
+                };
+            if never_held {
                 self.update_redemption_tracking_state(
                     &trade,
                     "already_redeemed",
@@ -13124,33 +13170,60 @@ impl Trader {
                     0.0 // Token lost, worth $0
                 };
 
-                // Use DB position cost/units when available so EXIT PnL matches settlement
-                // accounting even when fills differ from provisional trade snapshots.
+                let market_close_exit_key = Self::build_exit_event_key(
+                    trade.strategy_id.as_str(),
+                    trade.source_timeframe.as_str(),
+                    trade.market_timestamp,
+                    trade.token_id.as_str(),
+                    "EXIT",
+                    Some("production_market_close"),
+                );
+                let mut exit_already_recorded = false;
                 let mut settled_units = trade.units;
                 let mut total_cost = trade.units * trade.purchase_price;
                 if let Some(db) = self.tracking_db.as_ref() {
-                    match db.position_entry_basis_for_scope(
-                        trade.strategy_id.as_str(),
-                        trade.source_timeframe.as_str(),
+                    let open_basis = db.position_open_basis_for_scope(
+                        &trade.strategy_id,
+                        &trade.source_timeframe,
                         trade.market_timestamp,
-                        trade.token_id.as_str(),
-                    ) {
-                        Ok(Some((entry_units, entry_cost_usd))) => {
-                            if entry_units.is_finite() && entry_units > 0.0 {
-                                settled_units = entry_units;
-                            }
-                            if entry_cost_usd.is_finite() && entry_cost_usd > 0.0 {
-                                total_cost = entry_cost_usd;
-                            }
+                        &trade.token_id,
+                    );
+                    match db.market_close_exit_basis_for_key(&market_close_exit_key) {
+                        // A prior settlement consumed the open units. Redemption still uses its booked basis.
+                        Ok(Some(basis)) => {
+                            exit_already_recorded = true;
+                            (settled_units, total_cost) = basis;
                         }
-                        Ok(None) => {}
+                        Ok(None) => match open_basis {
+                            Ok(Some((units, _, true)))
+                                if units <= Self::redemption_balance_epsilon_shares() =>
+                            {
+                                self.update_redemption_tracking_state(
+                                    &trade,
+                                    "not_required",
+                                    None,
+                                    None,
+                                    Some("position_fully_exited_before_settlement"),
+                                );
+                                self.pending_trades.lock().await.remove(&key);
+                                Self::clear_inflight_redemption_tx(&trade.condition_id);
+                                Self::clear_condition_retry_after_epoch(&trade.condition_id);
+                                successful_conditions = successful_conditions.saturating_add(1);
+                                continue;
+                            }
+                            Ok(Some((units, cost, true))) => {
+                                settled_units = units;
+                                total_cost = cost;
+                            }
+                            Ok(_) => {}
+                            Err(e) => warn!(
+                                "Failed to load open position basis for {}: {}",
+                                market_close_exit_key, e
+                            ),
+                        },
                         Err(e) => warn!(
-                            "Failed to load position basis for strategy={} tf={} period={} token={}: {}",
-                            trade.strategy_id,
-                            trade.source_timeframe,
-                            trade.market_timestamp,
-                            trade.token_id,
-                            e
+                            "Failed to check existing market-close EXIT event key={}: {}",
+                            market_close_exit_key, e
                         ),
                     }
                 }
@@ -13172,24 +13245,6 @@ impl Trader {
 
                 // Accounting is settlement-first: once market resolution is known, emit EXIT
                 // regardless of redemption submit outcome. Redemption remains an operational step.
-                let market_close_exit_key = Self::build_exit_event_key(
-                    trade.strategy_id.as_str(),
-                    trade.source_timeframe.as_str(),
-                    trade.market_timestamp,
-                    trade.token_id.as_str(),
-                    "EXIT",
-                    Some("production_market_close"),
-                );
-                let mut exit_already_recorded = false;
-                if let Some(db) = self.tracking_db.as_ref() {
-                    match db.has_trade_event_key(market_close_exit_key.as_str()) {
-                        Ok(v) => exit_already_recorded = v,
-                        Err(e) => warn!(
-                            "Failed to check existing market-close EXIT event key={}: {}",
-                            market_close_exit_key, e
-                        ),
-                    }
-                }
                 if !exit_already_recorded {
                     self.record_trade_event_required_strategy(
                         trade.strategy_id.as_str(),
@@ -13220,6 +13275,40 @@ impl Trader {
                     !self.simulation_mode && token_winner && redeemable_live_api && !is_v2_position;
 
                 if !should_redeem {
+                    if token_winner && is_v2_position && !balance_zero && !self.simulation_mode {
+                        let pending_reason = match auto_redeemer_pending_reason {
+                            Some(reason) => reason,
+                            None => {
+                                let reason = match self
+                                    .api
+                                    .auto_redeemer_position_manager_approved()
+                                    .await
+                                {
+                                    Ok(true) => None,
+                                    Ok(false) => {
+                                        warn!("V2 winnings wait for the AutoRedeemer approval; the bot sets it at startup unless EVPOLY_AUTO_APPROVE=false");
+                                        Some("v2_winner_autoredeemer_not_approved")
+                                    }
+                                    Err(e) => {
+                                        warn!("V2 winnings wait for the AutoRedeemer approval; the bot sets it at startup unless EVPOLY_AUTO_APPROVE=false (approval check failed: {})", e);
+                                        Some("v2_winner_autoredeemer_check_failed")
+                                    }
+                                };
+                                auto_redeemer_pending_reason = Some(reason);
+                                reason
+                            }
+                        };
+                        if let Some(reason) = pending_reason {
+                            self.update_redemption_tracking_state(
+                                &trade,
+                                "pending",
+                                None,
+                                None,
+                                Some(reason),
+                            );
+                            continue;
+                        }
+                    }
                     // A V1 winner with a zero balance was already paid out (AutoRedeemer or an
                     // earlier redeem); it no longer waits for a redeemable flag.
                     if token_winner && !redeemable_live_api && !is_v2_position && !balance_zero {
@@ -15008,26 +15097,27 @@ impl Trader {
     }
 
     /// Whether the bot held this trade's position: a confirmed buy or recorded entry fills.
-    fn pending_trade_was_held(&self, trade: &PendingTrade) -> bool {
-        if trade.buy_order_confirmed {
-            return true;
-        }
-        let entry_units = self.tracking_db.as_ref().and_then(|db| {
-            db.position_entry_basis_for_scope(
-                trade.strategy_id.as_str(),
-                trade.source_timeframe.as_str(),
-                trade.market_timestamp,
-                trade.token_id.as_str(),
-            )
-            .ok()
-            .flatten()
-            .map(|(units, _)| units)
-        });
+    fn pending_trade_was_held(&self, trade: &PendingTrade) -> Result<bool> {
+        let entry_units = match &self.tracking_db {
+            Some(db) if !trade.buy_order_confirmed => db
+                .position_entry_basis_for_scope(
+                    &trade.strategy_id,
+                    &trade.source_timeframe,
+                    trade.market_timestamp,
+                    &trade.token_id,
+                )
+                .map(|basis| basis.map(|(units, _)| units)),
+            _ => Ok(None),
+        };
         Self::position_was_held(trade.buy_order_confirmed, entry_units)
     }
 
-    fn position_was_held(buy_order_confirmed: bool, entry_units: Option<f64>) -> bool {
-        buy_order_confirmed || entry_units.is_some_and(|units| units.is_finite() && units > 0.0)
+    fn position_was_held(
+        buy_order_confirmed: bool,
+        entry_units: Result<Option<f64>>,
+    ) -> Result<bool> {
+        Ok(buy_order_confirmed
+            || entry_units?.is_some_and(|units| units.is_finite() && units > 0.0))
     }
 
     /// Redemption state of a resolved trade the bot does not redeem itself.
@@ -15495,7 +15585,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_balance_winner_is_booked_as_paid_not_as_zero() {
+    fn zero_balance_winner_is_booked_as_paid_not_as_zero() -> anyhow::Result<()> {
         assert_eq!(
             Trader::unredeemed_settlement_state(true, false, true),
             ("already_redeemed", "winner_balance_zero_after_resolution")
@@ -15518,10 +15608,27 @@ mod tests {
         }
         // A zero balance settles on the result only for a position the bot held; a buy that
         // never filled (no confirmation, no recorded entry) is cleared without a result.
-        assert!(Trader::position_was_held(true, None));
-        assert!(Trader::position_was_held(false, Some(12.5)));
-        assert!(!Trader::position_was_held(false, Some(0.0)));
-        assert!(!Trader::position_was_held(false, None));
+        assert!(Trader::position_was_held(true, Ok(None))?);
+        assert!(Trader::position_was_held(false, Ok(Some(12.5)))?);
+        assert!(!Trader::position_was_held(false, Ok(Some(0.0)))?);
+        assert!(!Trader::position_was_held(false, Ok(None))?);
+        assert!(Trader::position_was_held(false, Err(anyhow::anyhow!("read failed"))).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sync_keeps_zero_balance_at_market_end_without_open_basis() {
+        let trade = tp_candidate_trade("premarket_v1", "15m", 0);
+        let end = Trader::market_end_timestamp(&trade);
+        assert!(!Trader::keep_zero_balance_for_settlement(
+            &trade,
+            end - 1,
+            0.0,
+            None
+        ));
+        assert!(Trader::keep_zero_balance_for_settlement(
+            &trade, end, 0.0, None
+        ));
     }
 
     #[test]

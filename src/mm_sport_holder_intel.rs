@@ -552,15 +552,9 @@ fn closed_position_offset_hours(row: &ClosedPositionEntry) -> Option<f64> {
     if end_iso.is_empty() {
         return None;
     }
-    // v2 `end_date` is a plain date (e.g. 2026-07-15); read it as 00:00 UTC.
-    let end_ts_ms = match DateTime::parse_from_rfc3339(end_iso) {
-        Ok(end_dt) => end_dt.with_timezone(&Utc).timestamp_millis(),
-        Err(_) => chrono::NaiveDate::parse_from_str(end_iso, "%Y-%m-%d")
-            .ok()?
-            .and_hms_opt(0, 0, 0)?
-            .and_utc()
-            .timestamp_millis(),
-    };
+    let end_ts_ms = DateTime::parse_from_rfc3339(end_iso)
+        .ok()?
+        .timestamp_millis();
     Some((end_ts_ms.saturating_sub(close_ts_ms) as f64) / 3_600_000.0)
 }
 
@@ -1004,13 +998,14 @@ mod tests {
         assert_eq!(up[0].outcome_index, Some(0));
 
         let last = r#"{"data":[{"condition_id":"0xc","event_slug":"nba-x","end_date":"2026-07-15","last_event_at":1783567027}],"pagination":{"has_more":false,"next_cursor":null}}"#;
-        let (closed, next) =
+        let (mut closed, next) =
             parse_data_api_v2_page::<ClosedPositionEntry>("/v2/positions", last).unwrap();
         assert!(next.is_none());
         assert_eq!(closed[0].timestamp, 1_783_567_027);
         assert_eq!(closed[0].condition_id, "0xc");
-        let hours = closed_position_offset_hours(&closed[0]).unwrap();
-        assert!(hours > 0.0, "{hours}");
+        assert_eq!(closed_position_offset_hours(&closed[0]), None);
+        closed[0].end_date = Some("2026-07-09T04:17:07Z".to_string());
+        assert_eq!(closed_position_offset_hours(&closed[0]), Some(1.0));
 
         let missing = r#"{"data":null,"pagination":{"has_more":false,"next_cursor":null}}"#;
         let (trades, next) =

@@ -2439,6 +2439,7 @@ SET
             SELECT s.settled_pnl_usd
             FROM settlements_v2 s
             WHERE s.position_key=positions_v2.position_key
+              AND positions_v2.status <> 'SETTLED' -- preserve earlier exit P&L on reopen
             ORDER BY s.ts_ms DESC, s.id DESC
             LIMIT 1
         ),
@@ -3286,7 +3287,13 @@ ON CONFLICT(position_key) DO UPDATE SET
     {
         let exit_units = event.units.unwrap_or(0.0).max(0.0);
         let exit_notional_usd = event.notional_usd.unwrap_or(0.0).max(0.0);
-        let exit_pnl = event.pnl_usd.unwrap_or(0.0);
+        let market_close = event_type == "EXIT" && is_market_close_reason(event.reason.as_deref());
+        // Market-close P&L is applied below using the settled units' cost basis.
+        let exit_pnl = if market_close {
+            0.0
+        } else {
+            event.pnl_usd.unwrap_or(0.0)
+        };
         conn.execute(
             r#"
 INSERT INTO positions_v2 (
@@ -3330,7 +3337,7 @@ ON CONFLICT(position_key) DO UPDATE SET
             ],
         )?;
 
-        if event_type == "EXIT" && is_market_close_reason(event.reason.as_deref()) {
+        if market_close {
             upsert_trade_lifecycle_market_close(
                 conn,
                 event,
@@ -3345,8 +3352,9 @@ ON CONFLICT(position_key) DO UPDATE SET
             )?;
             let entry_cost_from_position: Option<f64> = conn
                 .query_row(
-                    "SELECT entry_notional_usd + entry_fee_usd FROM positions_v2 WHERE position_key=?1",
-                    params![position_key],
+                    "SELECT (entry_notional_usd + entry_fee_usd) * COALESCE(?2, entry_units) / entry_units
+                     FROM positions_v2 WHERE position_key=?1 AND entry_units > 0.0",
+                    params![position_key, event.units],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -3403,7 +3411,7 @@ UPDATE positions_v2
 SET
     status='SETTLED',
     settled_payout_usd=?2,
-    realized_pnl_usd=?3,
+    realized_pnl_usd=realized_pnl_usd + ?3,
     settled_at_ms=?4,
     updated_at_ms=?4,
     exit_units=MAX(exit_units, ?5),
@@ -12559,6 +12567,47 @@ LIMIT 1
         })
     }
 
+    /// Remaining units, their proportional cost, and whether the scope has recorded entry units.
+    pub fn position_open_basis_for_scope(
+        &self,
+        strategy_id: &str,
+        timeframe: &str,
+        period_timestamp: u64,
+        token_id: &str,
+    ) -> Result<Option<(f64, f64, bool)>> {
+        let key = position_key(strategy_id, timeframe, period_timestamp, token_id);
+        self.with_conn_read(|conn| {
+            conn.query_row(
+                r#"
+SELECT remaining_units,
+       CASE WHEN entry_units > 0.0 THEN entry_cost * remaining_units / entry_units ELSE 0.0 END,
+       entry_units > 0.0
+FROM (
+    SELECT entry_units, entry_notional_usd + entry_fee_usd AS entry_cost,
+           MAX(entry_units - exit_units - COALESCE(inventory_consumed_units, 0.0), 0.0) AS remaining_units
+    FROM positions_v2 WHERE position_key=?1
+)
+"#,
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
+    pub fn market_close_exit_basis_for_key(&self, event_key: &str) -> Result<Option<(f64, f64)>> {
+        self.with_conn_read(|conn| {
+            conn.query_row(
+                "SELECT units, notional_usd - pnl_usd FROM trade_events WHERE event_key=?1",
+                params![event_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
     pub fn backfill_strategy_feature_snapshots_from_trade_events(
         &self,
         lookback_hours: i64,
@@ -15541,6 +15590,85 @@ WHERE strategy_id=?1 AND timeframe='5m' AND period_timestamp=?2 AND token_id='to
         let open = db.summarize_open_mtm_v2()?;
         assert_eq!(open.open_positions, 0);
 
+        drop(db);
+        cleanup_db(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn settlement_after_partial_exit_and_merge_preserves_realized_pnl() -> Result<()> {
+        let path = temp_db_path("partial_exit_settlement");
+        let db = TrackingDb::new(&path)?;
+        let entry = TradeEventRecord {
+            event_key: Some("entry".into()),
+            ts_ms: 1,
+            period_timestamp: 1,
+            timeframe: "5m".into(),
+            strategy_id: STRATEGY_ID_TEST_PRIMARY.into(),
+            asset_symbol: Some("BTC".into()),
+            condition_id: Some("condition".into()),
+            token_id: Some("token".into()),
+            token_type: Some("BTC Up".into()),
+            side: Some("BUY".into()),
+            event_type: "ENTRY_FILL".into(),
+            price: Some(0.5),
+            units: Some(16.0),
+            notional_usd: Some(8.0),
+            pnl_usd: None,
+            reason: None,
+        };
+        let open_basis =
+            || db.position_open_basis_for_scope(STRATEGY_ID_TEST_PRIMARY, "5m", 1, "token");
+        assert_eq!(open_basis()?, None);
+        db.record_trade_event(&entry)?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE positions_v2 SET entry_fee_usd=2.0, inventory_consumed_units=4.0",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let partial_exit = TradeEventRecord {
+            event_key: Some("tp".into()),
+            ts_ms: 2,
+            event_type: "EXIT_SIGNAL".into(),
+            side: Some("SELL".into()),
+            price: Some(0.875),
+            units: Some(4.0),
+            notional_usd: Some(3.5),
+            pnl_usd: Some(1.0),
+            ..entry
+        };
+        db.record_trade_event(&partial_exit)?;
+        assert_eq!(open_basis()?, Some((8.0, 5.0, true)));
+        let close = TradeEventRecord {
+            event_key: Some("close".into()),
+            ts_ms: 3,
+            event_type: "EXIT".into(),
+            reason: Some("production_market_close".into()),
+            price: Some(1.0),
+            units: Some(8.0),
+            notional_usd: Some(8.0),
+            pnl_usd: Some(3.0),
+            ..partial_exit
+        };
+        db.record_trade_event(&close)?;
+        assert!(db.record_trade_event(&close).is_err());
+        assert_eq!(open_basis()?, Some((0.0, 0.0, true)));
+        assert_eq!(
+            db.market_close_exit_basis_for_key("close")?,
+            Some((8.0, 5.0))
+        );
+        drop(db);
+
+        let db = TrackingDb::new(&path)?;
+        let pnl = db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT settled_pnl_usd, realized_pnl_usd FROM settlements_v2 JOIN positions_v2 USING (position_key)",
+                [], |row| Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?)),
+            )?)
+        })?;
+        assert_eq!(pnl, (3.0, 4.0));
         drop(db);
         cleanup_db(&path);
         Ok(())

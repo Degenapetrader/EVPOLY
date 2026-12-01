@@ -86,6 +86,12 @@ impl Default for WalletCheckReport {
 }
 
 impl WalletCheckReport {
+    fn deposit_wallet_address_error(&self) -> Option<&'static str> {
+        (self.wallet_type == "deposit" && self.funder.eq_ignore_ascii_case(&self.signer)).then_some(
+            "POLY_DEPOSIT_WALLET_ADDRESS equals the signer address; set it to the deposit wallet shown on polymarket.com",
+        )
+    }
+
     /// 1 when any check failed or could not run, else 2 when approvals are missing, a
     /// Proxy/Safe/Deposit wallet has no relayer key or its RELAYER_API_KEY_ADDRESS is not the
     /// signer, else 0.
@@ -218,6 +224,10 @@ pub async fn run(argv: Vec<String>) -> (String, i32) {
         Ok((signer, funder)) => {
             report.signer = signer;
             report.funder = funder;
+            if let Some(error) = report.deposit_wallet_address_error() {
+                report.errors.push(error.to_string());
+                return report.finish(&secrets);
+            }
         }
         Err(error) => {
             report
@@ -433,6 +443,24 @@ mod tests {
         assert!(!line.contains(key.trim_start_matches("0x")));
         assert!(!line.contains(relayer));
         assert!(line.contains("<redacted>"));
+    }
+
+    #[test]
+    fn only_deposit_wallets_reject_the_signer_as_funder() {
+        for wallet_type in ["eoa", "proxy", "safe", "deposit"] {
+            let mut report = ready_report(wallet_type);
+            assert!(report.deposit_wallet_address_error().is_none());
+            report.funder = report.signer.to_ascii_lowercase();
+            if wallet_type == "deposit" {
+                let error = report
+                    .deposit_wallet_address_error()
+                    .expect("signer as deposit wallet");
+                report.errors.push(error.to_string());
+                assert_eq!(report.finish(&[]).1, EXIT_ERROR);
+            } else {
+                assert!(report.deposit_wallet_address_error().is_none());
+            }
+        }
     }
 
     #[test]

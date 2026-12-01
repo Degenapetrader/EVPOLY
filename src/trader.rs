@@ -118,7 +118,6 @@ pub struct Trader {
     config: TradingConfig,
     simulation_mode: bool,
     total_profit: Arc<Mutex<f64>>,
-    booked_market_close_exits: Mutex<HashSet<String>>,
     trades_executed: Arc<Mutex<u64>>,
     pending_trades: Arc<Mutex<HashMap<String, PendingTrade>>>, // Key: period_timestamp
     tracking_db: Option<Arc<TrackingDb>>,                      // Optional SQLite tracker
@@ -495,7 +494,6 @@ impl Trader {
             config,
             simulation_mode,
             total_profit: Arc::new(Mutex::new(0.0)),
-            booked_market_close_exits: Mutex::new(HashSet::new()),
             trades_executed: Arc::new(Mutex::new(0)),
             pending_trades,
             tracking_db,
@@ -13174,63 +13172,69 @@ impl Trader {
                     0.0 // Token lost, worth $0
                 };
 
-                let market_close_exit_key = Self::build_exit_event_key(
-                    trade.strategy_id.as_str(),
-                    trade.source_timeframe.as_str(),
-                    trade.market_timestamp,
-                    trade.token_id.as_str(),
-                    "EXIT",
-                    Some("production_market_close"),
-                );
-                let mut exit_already_recorded = false;
+                if token_winner && is_v2_position && !balance_zero && !self.simulation_mode {
+                    let pending_reason = match auto_redeemer_pending_reason {
+                        Some(reason) => reason,
+                        None => {
+                            let reason = match self
+                                .api
+                                .auto_redeemer_position_manager_approved()
+                                .await
+                            {
+                                Ok(true) => None,
+                                Ok(false) => {
+                                    warn!("V2 winnings wait for the AutoRedeemer approval; the bot sets it at startup unless EVPOLY_AUTO_APPROVE=false");
+                                    Some("v2_winner_autoredeemer_not_approved")
+                                }
+                                Err(e) => {
+                                    warn!("V2 winnings wait for the AutoRedeemer approval; the bot sets it at startup unless EVPOLY_AUTO_APPROVE=false (approval check failed: {})", e);
+                                    Some("v2_winner_autoredeemer_check_failed")
+                                }
+                            };
+                            auto_redeemer_pending_reason = Some(reason);
+                            reason
+                        }
+                    };
+                    if let Some(reason) = pending_reason {
+                        self.update_redemption_tracking_state(
+                            &trade,
+                            "pending",
+                            None,
+                            None,
+                            Some(reason),
+                        );
+                        continue;
+                    }
+                }
+
+                // Use DB position cost/units when available so EXIT PnL matches settlement
+                // accounting even when fills differ from provisional trade snapshots.
                 let mut settled_units = trade.units;
                 let mut total_cost = trade.units * trade.purchase_price;
                 if let Some(db) = self.tracking_db.as_ref() {
-                    match db.market_close_exit_basis_for_key(&market_close_exit_key) {
-                        // A prior settlement consumed the open units. Redemption still uses its booked basis.
-                        Ok(Some(basis)) => {
-                            exit_already_recorded = true;
-                            (settled_units, total_cost) = basis;
+                    match db.position_entry_basis_for_scope(
+                        trade.strategy_id.as_str(),
+                        trade.source_timeframe.as_str(),
+                        trade.market_timestamp,
+                        trade.token_id.as_str(),
+                    ) {
+                        Ok(Some((entry_units, entry_cost_usd))) => {
+                            if entry_units.is_finite() && entry_units > 0.0 {
+                                settled_units = entry_units;
+                            }
+                            if entry_cost_usd.is_finite() && entry_cost_usd > 0.0 {
+                                total_cost = entry_cost_usd;
+                            }
                         }
-                        Ok(None) => match db.position_open_basis_for_scope(
-                            &trade.strategy_id,
-                            &trade.source_timeframe,
-                            trade.market_timestamp,
-                            &trade.token_id,
-                        ) {
-                            Ok(Some((units, cost, true)))
-                                if units > Self::redemption_balance_epsilon_shares() =>
-                            {
-                                settled_units = units;
-                                total_cost = cost;
-                            }
-                            Ok(Some((_, _, true))) if balance_zero => {
-                                self.update_redemption_tracking_state(
-                                    &trade,
-                                    "not_required",
-                                    None,
-                                    None,
-                                    Some("position_fully_exited_before_settlement"),
-                                );
-                                self.pending_trades.lock().await.remove(&key);
-                                Self::clear_inflight_redemption_tx(&trade.condition_id);
-                                Self::clear_condition_retry_after_epoch(&trade.condition_id);
-                                successful_conditions = successful_conditions.saturating_add(1);
-                                continue;
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                warn!(
-                                    "Failed to load open position basis for {}: {}; deferring settlement",
-                                    market_close_exit_key, e
-                                );
-                                continue;
-                            }
-                        },
+                        Ok(None) => {}
                         Err(e) => {
                             warn!(
-                                "Failed to check existing market-close EXIT event key={}: {}; deferring settlement",
-                                market_close_exit_key, e
+                                "Failed to load position basis for strategy={} tf={} period={} token={}: {}; deferring settlement",
+                                trade.strategy_id,
+                                trade.source_timeframe,
+                                trade.market_timestamp,
+                                trade.token_id,
+                                e
                             );
                             continue;
                         }
@@ -13254,12 +13258,31 @@ impl Trader {
 
                 // Accounting is settlement-first: once market resolution is known, emit EXIT
                 // regardless of redemption submit outcome. Redemption remains an operational step.
-                let mut booked_exits = self.booked_market_close_exits.lock().await;
-                if !exit_already_recorded && !booked_exits.contains(&market_close_exit_key) {
-                    let mut total = self.total_profit.lock().await;
+                let market_close_exit_key = Self::build_exit_event_key(
+                    trade.strategy_id.as_str(),
+                    trade.source_timeframe.as_str(),
+                    trade.market_timestamp,
+                    trade.token_id.as_str(),
+                    "EXIT",
+                    Some("production_market_close"),
+                );
+                let mut exit_already_recorded = false;
+                if let Some(db) = self.tracking_db.as_ref() {
+                    match db.has_trade_event_key(market_close_exit_key.as_str()) {
+                        Ok(v) => exit_already_recorded = v,
+                        Err(e) => {
+                            warn!(
+                                "Failed to check existing market-close EXIT event key={}: {}; deferring settlement",
+                                market_close_exit_key, e
+                            );
+                            continue;
+                        }
+                    }
+                }
+                if !exit_already_recorded {
                     self.record_trade_event_required_strategy(
                         trade.strategy_id.as_str(),
-                        Some(market_close_exit_key.clone()),
+                        Some(market_close_exit_key),
                         trade.market_timestamp,
                         Some(trade.source_timeframe.as_str()),
                         Some(trade.condition_id.clone()),
@@ -13273,10 +13296,10 @@ impl Trader {
                         Some(profit),
                         Some("production_market_close".to_string()),
                     );
+                    let mut total = self.total_profit.lock().await;
                     *total += profit;
-                    booked_exits.insert(market_close_exit_key);
+                    drop(total);
                 }
-                drop(booked_exits);
 
                 let redeemable_live_api =
                     api_redeemable_condition_ids.contains(&trade.condition_id);
@@ -13286,40 +13309,6 @@ impl Trader {
                     !self.simulation_mode && token_winner && redeemable_live_api && !is_v2_position;
 
                 if !should_redeem {
-                    if token_winner && is_v2_position && !balance_zero && !self.simulation_mode {
-                        let pending_reason = match auto_redeemer_pending_reason {
-                            Some(reason) => reason,
-                            None => {
-                                let reason = match self
-                                    .api
-                                    .auto_redeemer_position_manager_approved()
-                                    .await
-                                {
-                                    Ok(true) => None,
-                                    Ok(false) => {
-                                        warn!("V2 winnings wait for the AutoRedeemer approval; the bot sets it at startup unless EVPOLY_AUTO_APPROVE=false");
-                                        Some("v2_winner_autoredeemer_not_approved")
-                                    }
-                                    Err(e) => {
-                                        warn!("V2 winnings wait for the AutoRedeemer approval; the bot sets it at startup unless EVPOLY_AUTO_APPROVE=false (approval check failed: {})", e);
-                                        Some("v2_winner_autoredeemer_check_failed")
-                                    }
-                                };
-                                auto_redeemer_pending_reason = Some(reason);
-                                reason
-                            }
-                        };
-                        if let Some(reason) = pending_reason {
-                            self.update_redemption_tracking_state(
-                                &trade,
-                                "pending",
-                                None,
-                                None,
-                                Some(reason),
-                            );
-                            continue;
-                        }
-                    }
                     // A V1 winner with a zero balance was already paid out (AutoRedeemer or an
                     // earlier redeem); it no longer waits for a redeemable flag.
                     if token_winner && !redeemable_live_api && !is_v2_position && !balance_zero {

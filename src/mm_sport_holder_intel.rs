@@ -705,7 +705,7 @@ pub async fn fetch_wallet_profile(
     } else {
         0.0
     };
-    if timing_sample_count == 0 && (trade_stats.buy_count_30d + trade_stats.sell_count_30d) >= 20 {
+    if sample_count_30d == 0 && (trade_stats.buy_count_30d + trade_stats.sell_count_30d) >= 20 {
         pre_halt_sell_rate = (sell_trade_rate_30d * 0.25).clamp(0.0, 0.35);
         exit_window_sell_rate = (sell_trade_rate_30d * 0.15).clamp(0.0, 0.20);
     }

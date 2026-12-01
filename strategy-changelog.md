@@ -3,6 +3,13 @@
 This file documents EVPoly strategy architecture, decision flow, and change history.
 When strategy logic/config is changed, add a new dated entry under `## Change Log
 
+### 2026-12-01 — v2.7.0 Polymarket Protocol V2 trading core (all wallet types)
+- Shared order path for every strategy: Protocol V2 position IDs (bits 40..=103 clear) now sign for Exchange V3 `0xe3333700cA9d93003F00f0F71f8515005F6c00Aa` with EIP-712 domain version "3" for EOA (0), Proxy (1), Safe (2) and Deposit Wallet (3); CTF token IDs keep the CTF Exchange V2 and domain "2"; a V1 payload with a V2 id is refused (vendored SDK `sign`/`sign_with_neg_risk`). The local fallback order id uses the same neg-risk flag and domain as the signature (`src/api.rs`).
+- Outcome balances/allowances for V2 ids use CLOB `CONDITIONAL-V2` (sell checks, redeem/portfolio balance reads, sell allowance refresh); the V2 sell allowance key and the Deposit Wallet BUY collateral check use the Exchange V3 entry (`src/api.rs`).
+- Gamma market reads ask for `version=v1&version=v2`, take V2 outcome ids from `positionIds`, and fail closed on version/id mismatches (slug lookup and the active-markets keyset walk, now 50 rows per request because larger `/events/keyset` pages are gzip-only) (`src/api.rs`).
+- Deposit Wallet funder: `POLY_DEPOSIT_WALLET_ADDRESS`, with `POLY_FUNDER_WALLET_ADDRESS` as an alias (different values are refused); wallet addresses are accepted in any hex case and normalized to EIP-55. An unset `POLY_SIGNATURE_TYPE` keeps the 2.6.3 default. Deposit Wallet batch order posts stay disabled.
+- Approvals are check-only: startup reads the pUSD allowances (Exchange V3, CTF Exchange, Neg Risk CTF Exchange, Neg Risk Adapter 0xd91E or 0xadA2) and the Conditional Tokens / PositionManager operator approvals, and logs one warning plus a `wallet_setup_incomplete` event; the runtime never sends Protocol V2 approval transactions. New `--wallet-check` prints one JSON readiness line (exit 0 ready, 2 setup incomplete, 1 error) without placing orders or sending transactions (`src/wallet_check.rs`, `src/main.rs`).
+
 ### 2026-09-18 — v2.6.3 local operation and strategy retirement
 - Premarket/shared timeframe discovery now queries Polymarket directly for all supported symbols/timeframes (`src/main.rs`); remove Alpha 1/2 discovery and decision clients and automatic onboarding. Existing local ladders and Hit-only EVSnipe are preserved.
 - Endgame/EVCurve are permanently disabled in runtime config, admin status, and entry submission; saved env flags cannot restore them. SessionBand stays disabled. Existing positions retain close/redeem handling.

@@ -1,5 +1,12 @@
 # EVPoly Changelog
 
+## 2.7.0 — 2026-12-01 (Protocol V2 trading core)
+
+- Trade Polymarket Protocol V2 markets with every wallet type (EOA, Proxy, Safe, Deposit Wallet): V2 orders sign for Exchange V3 (domain "3"), V2 positions read as `CONDITIONAL-V2`, and Gamma reads include V2 markets and fail closed on id/version mismatches.
+- Approvals are checked, never sent, for Protocol V2: the bot warns (`wallet_setup_incomplete`) and asks you to finish the approval prompts on polymarket.com.
+- New `--wallet-check`: one-line JSON wallet readiness report (exit 0 ready, 2 setup incomplete, 1 error); no orders, no transactions, no secrets in the output.
+- `POLY_DEPOSIT_WALLET_ADDRESS` is the Deposit Wallet setting (`POLY_FUNDER_WALLET_ADDRESS` stays an alias); addresses are accepted in any hex case.
+
 ## 2.6.3 — 2026-09-18
 
 - Remove Alpha and EVPOLY hosted onboarding/signing dependencies. Use direct Polymarket discovery and local private-key signing.

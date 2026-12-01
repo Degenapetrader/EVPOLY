@@ -68,6 +68,7 @@ use crate::{
 const ORDER_NAME: Option<Cow<'static, str>> = Some(Cow::Borrowed("Polymarket CTF Exchange"));
 const VERSION_V1: Option<Cow<'static, str>> = Some(Cow::Borrowed("1"));
 const VERSION_V2: Option<Cow<'static, str>> = Some(Cow::Borrowed("2"));
+const VERSION_V3: Option<Cow<'static, str>> = Some(Cow::Borrowed("3"));
 const DEPOSIT_WALLET_NAME: &str = "DepositWallet";
 const DEPOSIT_WALLET_VERSION: &str = "1";
 const ORDER_TYPE_STRING: &str = concat!(
@@ -1715,12 +1716,26 @@ impl<K: Kind> Client<Authenticated<K>> {
     /// The EIP-712 domain and verifying contract are selected from the order's version:
     /// V2 orders sign against `exchange_v2` with domain version `"2"`; V1 orders sign
     /// against the legacy `exchange` (or neg-risk variant) with domain version `"1"`.
-    #[expect(
-        clippy::missing_panics_doc,
-        reason = "No need to publicly document as we are guarded by the typestate pattern. \
-        We cannot call `sign` without first calling `authenticate`"
-    )]
-    pub async fn sign<S: Signer>(
+    /// Protocol V2 position IDs ([`crate::is_v2_position_id`]) sign against Exchange V3
+    /// ([`crate::EXCHANGE_V3`]) with domain version `"3"` for every signature type, and a V1
+    /// payload carrying a V2 position ID is refused before signing.
+    pub async fn sign<S: Signer>(&self, signer: &S, order: SignableOrder) -> Result<SignedOrder> {
+        self.sign_with(signer, order, None).await
+    }
+
+    /// [`Self::sign`] with the caller's neg-risk flag instead of a CLOB `/neg-risk` lookup, so an
+    /// order hash the caller derives from the same flag always matches the signed domain.
+    pub async fn sign_with_neg_risk<S: Signer>(
+        &self,
+        signer: &S,
+        order: SignableOrder,
+        neg_risk: bool,
+    ) -> Result<SignedOrder> {
+        self.sign_with(signer, order, Some(neg_risk)).await
+    }
+
+    // `chain_id` is validated in `authenticate`, so the `expect` below cannot fire (typestate).
+    async fn sign_with<S: Signer>(
         &self,
         signer: &S,
         SignableOrder {
@@ -1729,6 +1744,7 @@ impl<K: Kind> Client<Authenticated<K>> {
             post_only,
             defer_exec,
         }: SignableOrder,
+        neg_risk: Option<bool>,
     ) -> Result<SignedOrder> {
         let chain_id = signer
             .chain_id()
@@ -1738,7 +1754,14 @@ impl<K: Kind> Client<Authenticated<K>> {
             OrderPayload::V1(p) => p.order.tokenId,
             OrderPayload::V2(p) => p.order.tokenId,
         };
-        let neg_risk = self.neg_risk(token_id).await?.neg_risk;
+        // Exchange V3 accepts only the V2 order format; never sign a V2 position for a V1 exchange.
+        if matches!(&payload, OrderPayload::V1(_)) && crate::is_v2_position_id(token_id) {
+            return Err(Error::validation("A V2 position ID requires a V2 order"));
+        }
+        let neg_risk = match neg_risk {
+            Some(neg_risk) => neg_risk,
+            None => self.neg_risk(token_id).await?.neg_risk,
+        };
         let config = contract_config(chain_id, neg_risk)
             .ok_or(Error::missing_contract_config(chain_id, neg_risk))?;
 
@@ -1749,13 +1772,17 @@ impl<K: Kind> Client<Authenticated<K>> {
                         "No V2 exchange contract configured for chain_id={chain_id}, neg_risk={neg_risk}"
                     ))
                 })?;
-                let domain = Eip712Domain {
+                let mut domain = Eip712Domain {
                     name: ORDER_NAME,
                     version: VERSION_V2,
                     chain_id: Some(U256::from(chain_id)),
                     verifying_contract: Some(exchange),
                     ..Eip712Domain::default()
                 };
+                if crate::is_v2_position_id(token_id) {
+                    domain.version = VERSION_V3;
+                    domain.verifying_contract = Some(crate::EXCHANGE_V3);
+                }
                 if p.order.signatureType == SignatureType::Poly1271 as u8 {
                     self.sign_poly1271_order(signer, &p.order, &domain, chain_id)
                         .await?
